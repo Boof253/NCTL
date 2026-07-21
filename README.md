@@ -20,10 +20,15 @@ Interactive menu — no CLI flags required.
 
 Output layout:
   <output-dir>/
+  
   ├── <Folder A>/                   ← per-scan files (phase 1)
+  
   │   ├── ScanA_20250511.xlsx
+  
   │   └── ScanA_20250511.pdf
+  
   ├── consolidated_reports/         ← phase 2 output
+  
   │   ├── <Folder A>/
   │   │   ├── Folder A_consolidated.xlsx
   │   │   └── Folder A_consolidated.pdf
