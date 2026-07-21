@@ -1,6 +1,40 @@
 # nessus_cli_improved
 A nessus cli tool that runs export, cleanup and schedule pipeline
 
+Nessus Pipeline — All-in-One
+==============================
+Phase 1  Export      : Login to Nessus, download every completed scan as
+                       xlsx and/or pdf, mirroring the folder structure.
+Phase 2  Consolidate : Merge all per-scan xlsx/pdf files per folder into
+                       one consolidated xlsx (Summary + Findings) and one
+                       merged pdf per folder.
+Phase 3  Sort/Clean  : Copy all consolidated xlsx → flat xls/ folder,
+                       pdf → flat pdf/ folder (no subfolders).
+                       Then for every xlsx: remove None-risk rows,
+                       remove duplicate findings, and write a severity
+                       count table + post-processing stats into Summary.
+
+Interactive menu — no CLI flags required.
+
+Output layout:
+  <output-dir>/
+  ├── <Folder A>/                   ← per-scan files (phase 1)
+  │   ├── ScanA_20250511.xlsx
+  │   └── ScanA_20250511.pdf
+  ├── consolidated_reports/         ← phase 2 output
+  │   ├── <Folder A>/
+  │   │   ├── Folder A_consolidated.xlsx
+  │   │   └── Folder A_consolidated.pdf
+  ├── xls/                          ← phase 3: flat, all xlsx here
+  │   ├── Folder A_consolidated.xlsx
+  │   └── Folder B_consolidated.xlsx
+  └── pdf/                          ← phase 3: flat, all pdf here
+      ├── Folder A_consolidated.pdf
+      └── Folder B_consolidated.pdf
+
+
+Main Menu - Overview
+
 ════════════════════════════════════════════════════════════════
   Nessus Pipeline — Export · Consolidate · Clean
   2026-07-21 09:49:22
@@ -20,6 +54,5 @@ A nessus cli tool that runs export, cleanup and schedule pipeline
   9. Settings          — Format, PDF chapters, output dir …
  10. Exit
 ────────────────────────────────────────────────────────────────
-  Option [1]: 
 
   
