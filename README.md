@@ -56,8 +56,11 @@ Main Menu - Overview
 ════════════════════════════════════════════════════════════════
 
 ────────────────────────────────────────────────────────────────
+
   Main Menu
+  
 ────────────────────────────────────────────────────────────────
+
   1. Full Pipeline     — Export → Consolidate → Sort/Clean/Dedup
   2. Phase 1 only      — Export scans from Nessus
   3. Phase 2 only      — Consolidate existing per-scan reports
@@ -68,6 +71,7 @@ Main Menu - Overview
   8. Scan Scheduler    — Pick a folder + scans, set a recurring schedule
   9. Settings          — Format, PDF chapters, output dir …
  10. Exit
+ 
 ────────────────────────────────────────────────────────────────
 
   
