@@ -30,13 +30,21 @@ Output layout:
   ├── consolidated_reports/         ← phase 2 output
   
   │   ├── <Folder A>/
+  
   │   │   ├── Folder A_consolidated.xlsx
+  
   │   │   └── Folder A_consolidated.pdf
+  
   ├── xls/                          ← phase 3: flat, all xlsx here
+  
   │   ├── Folder A_consolidated.xlsx
+  
   │   └── Folder B_consolidated.xlsx
+  
   └── pdf/                          ← phase 3: flat, all pdf here
+  
       ├── Folder A_consolidated.pdf
+      
       └── Folder B_consolidated.pdf
 
 
