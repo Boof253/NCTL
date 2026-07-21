@@ -1,0 +1,2031 @@
+#!/usr/bin/env python3
+"""
+Nessus Pipeline — All-in-One
+==============================
+Phase 1  Export      : Login to Nessus, download every completed scan as
+                       xlsx and/or pdf, mirroring the folder structure.
+Phase 2  Consolidate : Merge all per-scan xlsx/pdf files per folder into
+                       one consolidated xlsx (Summary + Findings) and one
+                       merged pdf per folder.
+Phase 3  Sort/Clean  : Copy all consolidated xlsx → flat xls/ folder,
+                       pdf → flat pdf/ folder (no subfolders).
+                       Then for every xlsx: remove None-risk rows,
+                       remove duplicate findings, and write a severity
+                       count table + post-processing stats into Summary.
+
+Interactive menu — no CLI flags required.
+
+Output layout:
+  <output-dir>/
+  ├── <Folder A>/                   ← per-scan files (phase 1)
+  │   ├── ScanA_20250511.xlsx
+  │   └── ScanA_20250511.pdf
+  ├── consolidated_reports/         ← phase 2 output
+  │   ├── <Folder A>/
+  │   │   ├── Folder A_consolidated.xlsx
+  │   │   └── Folder A_consolidated.pdf
+  ├── xls/                          ← phase 3: flat, all xlsx here
+  │   ├── Folder A_consolidated.xlsx
+  │   └── Folder B_consolidated.xlsx
+  └── pdf/                          ← phase 3: flat, all pdf here
+      ├── Folder A_consolidated.pdf
+      └── Folder B_consolidated.pdf
+
+Requirements:
+    pip3 install requests openpyxl pypdf tqdm
+"""
+
+import csv
+import getpass
+import io
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+import requests
+from collections import defaultdict
+from datetime import datetime
+
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+try:
+    from tqdm import tqdm
+    HAS_TQDM = True
+except ImportError:
+    HAS_TQDM = False
+
+requests.packages.urllib3.disable_warnings(
+    requests.packages.urllib3.exceptions.InsecureRequestWarning
+)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONSTANTS & STYLES
+# ══════════════════════════════════════════════════════════════════════════════
+SEVERITY_ORDER   = ["Critical", "High", "Medium", "Low", "Info", "None"]
+SEVERITY_DISPLAY = ["Critical", "High", "Medium", "Low", "Info"]   # no None in tables
+SEVERITY_COLORS = {
+    "Critical": ("9B0000", "FFFFFF"),
+    "High":     ("C00000", "FFFFFF"),
+    "Medium":   ("E26B0A", "FFFFFF"),
+    "Low":      ("FFD700", "000000"),
+    "Info":     ("4472C4", "FFFFFF"),
+    "None":     ("D9D9D9", "000000"),
+}
+
+_thin        = Side(style="thin", color="CCCCCC")
+THIN_BORDER  = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
+HEADER_FILL  = PatternFill("solid", start_color="1F4E79")
+HEADER_FONT  = Font(bold=True, color="FFFFFF", name="Arial", size=10)
+TITLE_FONT   = Font(bold=True, color="1F4E79", name="Arial", size=13)
+SUBTEXT_FONT = Font(italic=True, color="595959", name="Arial", size=9)
+NORMAL_FONT  = Font(name="Arial", size=9)
+BOLD_FONT    = Font(bold=True, name="Arial", size=10)
+
+PDF_CHAPTER_OPTIONS = {
+    "1": ("vuln_hosts_summary", "Executive / Hosts Summary"),
+    "2": ("vuln_by_host",       "Vulnerabilities by Host  [default]"),
+    "3": ("vuln_by_plugin",     "Vulnerabilities by Plugin"),
+    "4": ("remediations",       "Remediations"),
+    "5": ("compliance_exec",    "Compliance Executive Summary"),
+    "6": ("compliance",         "Compliance Detail"),
+}
+
+DEDUP_KEY_HEADERS = ["Plugin ID", "Host", "Risk", "Name", "Plugin Name", "Port", "Protocol"]
+
+# Columns to exclude from xlsx output — not useful for analysts, speeds up export
+EXCLUDED_COLUMNS = {"Plugin ID", "Protocol", "Synopsis", "See Also"}
+
+
+# Standard cell alignment for all data cells in Findings sheets (built once, reused)
+_DATA_ALIGN_OBJ = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PROGRESS BAR HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+class _BarStub:
+    def update(self, n=1):        pass
+    def set_postfix_str(self, s): pass
+    def set_description(self, s): pass
+    def write(self, s):           print(s)
+    def close(self):              pass
+    def __enter__(self):          return self
+    def __exit__(self, *a):       pass
+
+
+def make_bar(total, desc, position=0, colour="cyan", unit="item", leave=None):
+    if HAS_TQDM:
+        return tqdm(
+            total=total, desc=desc, position=position,
+            leave=(position == 0) if leave is None else leave,
+            colour=colour, unit=unit,
+            bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} {unit} [{elapsed}<{remaining}]",
+        )
+    return _BarStub()
+
+
+def wait_until_ready(desc, poll_fn, poll_sec, max_polls):
+    bar = make_bar(max_polls, desc, position=1, colour="yellow", unit="s")
+    for _ in range(max_polls):
+        if poll_fn():
+            bar.update(max_polls); bar.close(); return True
+        bar.update(1); time.sleep(poll_sec)
+    bar.close(); return False
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SHARED STYLE / UTIL HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+def safe_name(name):
+    return re.sub(r'[\\/*?:"<>|]', "_", name).strip()
+
+
+def strip_copy_of(name):
+    """Remove leading 'Copy of ' (any case, any amount) from a name."""
+    return re.sub(r'(?i)^(copy of\s+)+', "", name).strip()
+
+
+def divider(char="═", width=64):
+    print(char * width)
+
+
+BACK = "__BACK__"   # sentinel returned by ask() when the user types b/back
+
+
+def ask(prompt, default=None, secret=False, allow_back=False):
+    tag     = "  ['b'=back]" if allow_back else ""
+    display = f"{prompt}{tag} [{default}]: " if default else f"{prompt}{tag}: "
+    try:
+        val = getpass.getpass(display) if secret else input(display).strip()
+    except (EOFError, KeyboardInterrupt):
+        print(); return default or ""
+    if allow_back and val.strip().lower() in ("b", "back"):
+        return BACK
+    return val if val else (default or "")
+
+
+def parse_number_selection(raw, max_n):
+    """
+    Parses input like '1,3,5' or '1-4' or '1,3-5,8' into a sorted list of
+    valid 1-based indices within [1, max_n]. Returns [] if nothing valid.
+    """
+    raw = raw.strip()
+    if not raw:
+        return []
+    if raw.lower() == "all":
+        return list(range(1, max_n + 1))
+
+    result = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            if len(bounds) == 2 and bounds[0].strip().isdigit() and bounds[1].strip().isdigit():
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if lo > hi:
+                    lo, hi = hi, lo
+                for n in range(lo, hi + 1):
+                    if 1 <= n <= max_n:
+                        result.add(n)
+        elif part.isdigit():
+            n = int(part)
+            if 1 <= n <= max_n:
+                result.add(n)
+    return sorted(result)
+
+
+def ask_choice(prompt, choices, default=None):
+    print(f"\n  {prompt}")
+    for i, (key, label) in enumerate(choices, 1):
+        marker = "  ◄" if default and key == default else ""
+        print(f"    {i}. {label}{marker}")
+    default_idx = str(next((i for i, (k, _) in enumerate(choices, 1) if k == default), 1))
+    while True:
+        raw = ask("  Choice", default=default_idx)
+        if raw.isdigit() and 1 <= int(raw) <= len(choices):
+            return choices[int(raw) - 1][0]
+        print(f"  ✗ Enter a number between 1 and {len(choices)}")
+
+
+def order_fields(fieldnames):
+    """
+    Ensure column order in Findings sheet:
+      - All normal columns first (as Nessus returns them, minus excluded)
+      - Plugin Output forced to last column
+    """
+    fnames = list(fieldnames)
+    if "Plugin Output" in fnames:
+        fnames.remove("Plugin Output")
+        fnames.append("Plugin Output")
+    return fnames
+
+
+_SEV_FILL_CACHE: dict = {}
+
+def sev_fill(sev):
+    """Cached — PatternFill/Font are expensive to construct; cache by severity."""
+    if sev not in _SEV_FILL_CACHE:
+        bg, fg = SEVERITY_COLORS.get(sev, ("FFFFFF", "000000"))
+        _SEV_FILL_CACHE[sev] = (
+            PatternFill("solid", start_color=bg),
+            Font(color=fg, name="Arial", size=9),
+        )
+    return _SEV_FILL_CACHE[sev]
+
+
+def style_header_row(ws, row_num, ncols):
+    for c in range(1, ncols + 1):
+        cell = ws.cell(row=row_num, column=c)
+        cell.fill      = HEADER_FILL
+        cell.font      = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border    = THIN_BORDER
+
+
+def autofit(ws, max_width=58):
+    for col_cells in ws.columns:
+        col_letter = get_column_letter(col_cells[0].column)
+        max_len    = max((len(str(c.value or "")) for c in col_cells), default=8)
+        ws.column_dimensions[col_letter].width = min(max_len + 3, max_width)
+
+
+def sev_sort_key(sev_val):
+    sev = (sev_val or "None").strip()
+    return SEVERITY_ORDER.index(sev) if sev in SEVERITY_ORDER else len(SEVERITY_ORDER)
+
+
+def count_severities(rows, risk_key="Risk"):
+    """
+    Count unique vulnerabilities per severity — matches Nessus UI exactly.
+    Nessus UI counts unique Plugin IDs per severity, NOT per-host rows.
+    e.g. one plugin affecting 34 hosts = 1 High finding in Nessus UI.
+    Falls back to plain row-count if Plugin ID column is absent.
+    """
+    counts = {s: 0 for s in SEVERITY_ORDER}
+    seen   = set()   # (plugin_id, severity) already counted
+    for row in rows:
+        sev       = (row.get(risk_key) or "None").strip()
+        plugin_id = str(row.get("Plugin ID", "") or "").strip()
+        if plugin_id:
+            key = (plugin_id, sev)
+            if key in seen:
+                continue
+            seen.add(key)
+        if sev in counts:
+            counts[sev] += 1
+    return counts
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# NESSUS API
+# ══════════════════════════════════════════════════════════════════════════════
+def _get(url, hdrs):
+    r = requests.get(url, verify=False, headers=hdrs); r.raise_for_status(); return r
+
+def _post(url, hdrs, data=None):
+    r = requests.post(url, verify=False, headers=hdrs, json=data or {}); r.raise_for_status(); return r
+
+def _delete(url, hdrs):
+    requests.delete(url, verify=False, headers=hdrs)
+
+def _put(url, hdrs, data=None):
+    r = requests.put(url, verify=False, headers=hdrs, json=data or {})
+    if not r.ok:
+        try:
+            detail = r.json().get("error", "") or r.text
+        except Exception:
+            detail = r.text
+        raise requests.exceptions.HTTPError(
+            f"{r.status_code} error for {url} — {detail or 'no detail'}", response=r
+        )
+    return r
+
+
+def get_api_token(base_url):
+    """
+    Extract the X-API-Token from nessus6.js.
+    Nessus Professional requires this token on all state-changing requests
+    (PUT, POST for scan edits) — without it, those return 412.
+    The token is embedded as a static string in the JS bundle.
+    """
+    try:
+        r = requests.get(f"{base_url}/nessus6.js", verify=False)
+        match = re.search(r'[Kk]ey\s*[=:]\s*["\']([0-9a-fA-F-]{36})["\']', r.text)
+        if not match:
+            # broader fallback pattern
+            match = re.search(r'"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"', r.text)
+        if match:
+            return match.group(1)
+    except Exception:
+        pass
+    return ""
+
+
+def nessus_login(base_url, username, password):
+    r = requests.post(f"{base_url}/session", verify=False,
+                      headers={"Content-Type": "application/json"},
+                      json={"username": username, "password": password})
+    r.raise_for_status()
+    token     = r.json()["token"]
+    api_token = get_api_token(base_url)
+    hdrs = {
+        "X-Cookie":     f"token={token}",
+        "X-API-Token":  api_token,
+        "Content-Type": "application/json",
+    }
+    return hdrs, token
+
+
+def nessus_logout(base_url, token):
+    try:
+        _delete(f"{base_url}/session", {"X-Cookie": f"token={token}"})
+    except Exception:
+        pass   # best-effort logout
+
+
+def nessus_ensure_login(cfg):
+    """
+    Return (hdrs, token) for the current session.
+    If not logged in yet (or session expired), prompt for credentials and login.
+    Stores hdrs+token in cfg so subsequent calls reuse the same session.
+    """
+    # Probe existing session
+    if cfg.get("_hdrs") and cfg.get("_token"):
+        try:
+            _get(f"{cfg['base_url']}/session", cfg["_hdrs"])
+            return cfg["_hdrs"], cfg["_token"]   # still valid
+        except Exception:
+            pass   # session expired — fall through to re-login
+
+    # Need fresh login
+    collect_nessus_creds(cfg)
+    try:
+        hdrs, token = nessus_login(cfg["base_url"], cfg["user"], cfg["passwd"])
+    except Exception as e:
+        raise RuntimeError(f"Login failed: {e}")
+    cfg["_hdrs"]  = hdrs
+    cfg["_token"] = token
+    _SCAN_CACHE.pop(cfg.get("base_url", ""), None)   # clear stale cache on login
+    return hdrs, token
+
+
+_SCAN_CACHE: dict = {}   # {base_url: (folders, scans)} — cleared on login
+
+def fetch_scans(base_url, hdrs, force_refresh=False):
+    """Fetch scans list with session-level cache. Pass force_refresh=True after launching scans."""
+    if not force_refresh and base_url in _SCAN_CACHE:
+        return _SCAN_CACHE[base_url]
+    data    = _get(f"{base_url}/scans", hdrs).json()
+    folders = {f["id"]: f["name"] for f in data.get("folders", [])}
+    result  = folders, data.get("scans") or []
+    _SCAN_CACHE[base_url] = result
+    return result
+
+
+def list_folders_with_counts(base_url, hdrs):
+    """Returns [(folder_name, scan_count), ...] sorted alphabetically."""
+    folders, scans = fetch_scans(base_url, hdrs)
+    counts = defaultdict(int)
+    for scan in scans:
+        fid = scan.get("folder_id")
+        counts[folders.get(fid, f"folder_{fid}")] += 1
+    return sorted(counts.items(), key=lambda x: x[0].lower())
+
+
+def list_scans_in_folder(base_url, hdrs, folder_name):
+    """Returns [(scan_id, scan_name, status), ...] for scans in the given folder, sorted by name."""
+    folders, scans = fetch_scans(base_url, hdrs)
+    matched = [
+        (s["id"], s.get("name", f"scan_{s['id']}"), s.get("status", "unknown"))
+        for s in scans
+        if folders.get(s.get("folder_id"), f"folder_{s.get('folder_id')}") == folder_name
+    ]
+    return sorted(matched, key=lambda x: x[1].lower())
+
+
+def list_all_scans(base_url, hdrs):
+    """Returns [(scan_id, scan_name, status, folder_name), ...] for every scan on the server, sorted by name."""
+    folders, scans = fetch_scans(base_url, hdrs)
+    result = [
+        (s["id"], s.get("name", f"scan_{s['id']}"), s.get("status", "unknown"),
+         folders.get(s.get("folder_id"), f"folder_{s.get('folder_id')}"))
+        for s in scans
+    ]
+    return sorted(result, key=lambda x: x[1].lower())
+
+
+def search_scans(base_url, hdrs, keyword):
+    """Returns [(scan_id, scan_name, status, folder_name), ...] whose name contains keyword (case-insensitive)."""
+    kw = keyword.strip().lower()
+    if not kw:
+        return []
+    return [s for s in list_all_scans(base_url, hdrs) if kw in s[1].lower()]
+
+
+def launch_scan(base_url, hdrs, scan_id):
+    """Trigger an immediate scan run. Returns the scan_uuid of the launched run."""
+    r = _post(f"{base_url}/scans/{scan_id}/launch", hdrs, {})
+    return r.json().get("scan_uuid", "")
+
+
+def set_scan_schedule(base_url, hdrs, scan_id, rrule, starttime, timezone="Asia/Kolkata"):
+    """
+    Enable Nessus-native recurring schedule on a scan via PUT /scans/{id}.
+    Fetches existing scan settings first and merges schedule fields on top so
+    Nessus does not reject the request for missing required fields or move the
+    scan out of its folder.
+    """
+    freq_match  = re.search(r'FREQ=([A-Z]+)', rrule)
+    launch_freq = freq_match.group(1) if freq_match else "MONTHLY"
+
+    if "INTERVAL=" not in rrule:
+        rrule = re.sub(r'(FREQ=[A-Z]+)', r'\1;INTERVAL=1', rrule, count=1)
+
+    # Fetch full current scan details — carry ALL existing settings forward
+    current  = _get(f"{base_url}/scans/{scan_id}", hdrs).json()
+    info     = current.get("info", {})
+    existing = current.get("settings", {})
+
+    merged_settings = dict(existing)
+    merged_settings.setdefault("name",         info.get("name", ""))
+    merged_settings.setdefault("text_targets", info.get("targets", ""))
+    merged_settings.setdefault("description",  info.get("description", ""))
+    # Keep folder_id — omitting it moves the scan to "My Scans"
+    folder_id = info.get("folder_id") or existing.get("folder_id")
+    if folder_id is not None:
+        merged_settings["folder_id"] = folder_id
+
+    merged_settings.update({
+        "enabled":       True,
+        "launch":        launch_freq,
+        "rrules":        rrule,
+        "starttime":     starttime,
+        "timezone":      timezone,
+        "schedule_scan": "yes",
+    })
+
+    r = requests.put(f"{base_url}/scans/{scan_id}", verify=False,
+                     headers=hdrs, json={"settings": merged_settings})
+    if not r.ok:
+        try:    detail = r.json().get("error", "") or r.text
+        except: detail = r.text
+        raise requests.exceptions.HTTPError(
+            f"{r.status_code} — {detail or 'no detail'}", response=r)
+    return r.json() if r.content else {}
+
+
+# ── RRULE builder — guided menu, no need to memorize iCal syntax ──────────────
+WEEKDAY_CODES = {
+    "1": ("MO", "Monday"),    "2": ("TU", "Tuesday"),  "3": ("WE", "Wednesday"),
+    "4": ("TH", "Thursday"),  "5": ("FR", "Friday"),   "6": ("SA", "Saturday"),
+    "7": ("SU", "Sunday"),
+}
+
+
+def build_rrule_interactive():
+    """
+    Walks the user through building an iCal RRULE string for a Nessus schedule.
+    Returns (rrule_string, human_description), or BACK if the user backs out
+    of the frequency menu (any sub-prompt backing out just re-shows that menu).
+    """
+    while True:
+        print()
+        print("  How often should this scan run?")
+        print("    1. Daily")
+        print("    2. Weekly (on a specific weekday)")
+        print("    3. Monthly — on a specific date (e.g. 21st of every month)")
+        print("    4. Monthly — on the Nth weekday (e.g. 3rd Sunday of every month)")
+        freq_choice = ask("  Choice", default="3", allow_back=True)
+        if freq_choice == BACK:
+            return BACK
+
+        if freq_choice == "1":
+            return "FREQ=DAILY", "Every day"
+
+        if freq_choice == "2":
+            print()
+            for k, (code, label) in WEEKDAY_CODES.items():
+                print(f"    {k}. {label}")
+            wd = ask("  Day of week", default="7", allow_back=True)
+            if wd == BACK: continue
+            code, label = WEEKDAY_CODES.get(wd, ("SU", "Sunday"))
+            return f"FREQ=WEEKLY;BYDAY={code}", f"Every week on {label}"
+
+        if freq_choice == "3":
+            day = ask("  Day of month (1-31)", default="21", allow_back=True)
+            if day == BACK: continue
+            try:
+                day_int = max(1, min(31, int(day)))
+            except ValueError:
+                day_int = 21
+            return f"FREQ=MONTHLY;BYMONTHDAY={day_int}", f"Every month on day {day_int}"
+
+        if freq_choice == "4":
+            print()
+            print("    Which occurrence?")
+            print("      1. 1st    2. 2nd    3. 3rd    4. 4th    5. Last")
+            nth_raw = ask("    Choice", default="3", allow_back=True)
+            if nth_raw == BACK: continue
+            nth_map = {"1": "1", "2": "2", "3": "3", "4": "4", "5": "-1"}
+            nth = nth_map.get(nth_raw, "3")
+            nth_label = {"1": "1st", "2": "2nd", "3": "3rd", "4": "4th", "-1": "last"}[nth]
+
+            print()
+            for k, (code, label) in WEEKDAY_CODES.items():
+                print(f"    {k}. {label}")
+            wd = ask("  Day of week", default="7", allow_back=True)
+            if wd == BACK: continue
+            code, label = WEEKDAY_CODES.get(wd, ("SU", "Sunday"))
+
+            return f"FREQ=MONTHLY;BYDAY={nth}{code}", f"Every month on the {nth_label} {label}"
+
+        print("  ✗ Enter a number between 1 and 4")
+
+
+def build_starttime_interactive(default_hour="20", default_minute="00"):
+    """
+    Ask for the time-of-day the scan should kick off at, and the anchor date.
+    Returns (starttime_str, human_desc), or BACK if the user backs out at the
+    date prompt (backing out of hour/minute just re-asks from the date).
+    """
+    while True:
+        print()
+        today = datetime.now()
+        date_str = ask("  Anchor start date (YYYY-MM-DD) — first occurrence on/after this date",
+                       default=today.strftime("%Y-%m-%d"), allow_back=True)
+        if date_str == BACK:
+            return BACK
+        hour = ask("  Hour (24h, 0-23)", default=default_hour, allow_back=True)
+        if hour == BACK: continue
+        minute = ask("  Minute (0-59)", default=default_minute, allow_back=True)
+        if minute == BACK: continue
+
+        try:
+            date_part = datetime.strptime(date_str.strip(), "%Y-%m-%d")
+        except ValueError:
+            print("  ⚠  Invalid date, using today.")
+            date_part = today
+
+        try:
+            h = max(0, min(23, int(hour)))
+        except ValueError:
+            h = 20
+        try:
+            m = max(0, min(59, int(minute)))
+        except ValueError:
+            m = 0
+
+        starttime = date_part.strftime("%Y%m%d") + f"T{h:02d}{m:02d}00"
+        human     = f"{date_part.strftime('%Y-%m-%d')} at {h:02d}:{m:02d}"
+        return starttime, human
+
+
+def _download_export(base_url, hdrs, scan_id, file_id, token_val):
+    try:    return _get(f"{base_url}/scans/{scan_id}/export/{file_id}/download", hdrs)
+    except: return _get(f"{base_url}/tokens/{token_val}/download", hdrs)
+
+
+def export_scan_csv(base_url, hdrs, scan_id, scan_name):
+    r = _post(f"{base_url}/scans/{scan_id}/export", hdrs, {"format": "csv"})
+    file_id, token_val = r.json()["file"], r.json().get("token", "")
+    if not wait_until_ready(
+        f"    ⏳ CSV  [{scan_name[:32]}]",
+        lambda: _get(f"{base_url}/scans/{scan_id}/export/{file_id}/status", hdrs).json().get("status") == "ready",
+        2, 120
+    ): raise TimeoutError(f"CSV export timed out (scan {scan_id})")
+    return _download_export(base_url, hdrs, scan_id, file_id, token_val).text
+
+
+def export_scan_pdf(base_url, hdrs, scan_id, scan_name, chapters):
+    r = _post(f"{base_url}/scans/{scan_id}/export", hdrs, {"format": "pdf", "chapters": chapters})
+    file_id, token_val = r.json()["file"], r.json().get("token", "")
+    if not wait_until_ready(
+        f"    ⏳ PDF  [{scan_name[:32]}]",
+        lambda: _get(f"{base_url}/scans/{scan_id}/export/{file_id}/status", hdrs).json().get("status") == "ready",
+        3, 180
+    ): raise TimeoutError(f"PDF export timed out (scan {scan_id})")
+    return _download_export(base_url, hdrs, scan_id, file_id, token_val).content
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PER-SCAN EXCEL BUILDER  (Phase 1)
+# ══════════════════════════════════════════════════════════════════════════════
+def _write_scan_summary(wb, scan_name, scan_id, folder_name, status, rows, fieldnames):
+    ws = wb.create_sheet("Summary")
+    counts = count_severities(rows)   # unique-plugin counts, matches Nessus UI
+    hosts  = set()
+    for row in rows:
+        h = row.get("Host", "") or row.get("IP Address", "")
+        if h: hosts.add(h)
+
+    unique_total = sum(counts[s] for s in SEVERITY_ORDER if s != "None")
+
+    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["B"].width = 40
+    ws["A1"] = strip_copy_of(scan_name);  ws["A1"].font = TITLE_FONT;  ws.merge_cells("A1:B1")
+    ws["A2"] = f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+    ws["A2"].font = SUBTEXT_FONT;  ws.merge_cells("A2:B2")
+    ws.append([])
+
+    for k, v in [("Scan ID", str(scan_id)), ("Scan Name", strip_copy_of(scan_name)),
+                 ("Folder", folder_name), ("Status", status),
+                 ("Unique Hosts", str(len(hosts))),
+                 ("Unique Vulnerabilities", str(unique_total)),
+                 ("Total Rows (all hosts)", str(len(rows)))]:
+        r = ws.max_row + 1
+        ws.cell(row=r, column=1, value=k).font = BOLD_FONT
+        ws.cell(row=r, column=2, value=v).font  = NORMAL_FONT
+
+    # Severity count table — unique plugins, matches Nessus UI
+    ws.append([])
+    ws.append(["Severity", "Unique Plugins"])
+    style_header_row(ws, ws.max_row, 2)
+    for sev in SEVERITY_ORDER:
+        r = ws.max_row + 1
+        c1 = ws.cell(row=r, column=1, value=sev)
+        c2 = ws.cell(row=r, column=2, value=counts[sev])
+        fill, font = sev_fill(sev)
+        for cell in (c1, c2):
+            cell.fill = fill;  cell.font = font;  cell.border = THIN_BORDER
+        c2.alignment = Alignment(horizontal="center")
+
+
+def _write_findings_sheet(wb, rows, fieldnames):
+    ws = wb.create_sheet("Findings")
+    if not fieldnames:
+        ws["A1"] = "No data";  return
+
+    # Fix column order: Plugin Output last
+    fnames  = order_fields(fieldnames)
+    sev_idx = fnames.index("Risk") + 1 if "Risk" in fnames else None
+
+    ws.append(fnames);  style_header_row(ws, 1, len(fnames));  ws.freeze_panes = "A2"
+
+    # Sort by severity only — Critical first, regardless of file name
+    for row in sorted(rows, key=lambda r: sev_sort_key(r.get("Risk", "None"))):
+        ws.append([row.get(f, "") for f in fnames])
+        rn = ws.max_row
+        ws.row_dimensions[rn].height = 40   # comfortable height for wrapped text
+        for c in range(1, len(fnames) + 1):
+            cell           = ws.cell(row=rn, column=c)
+            cell.font      = NORMAL_FONT
+            cell.border    = THIN_BORDER
+            cell.alignment = _DATA_ALIGN_OBJ
+        if sev_idx:
+            fill, font = sev_fill((row.get("Risk") or "None").strip())
+            ws.cell(row=rn, column=sev_idx).fill = fill
+            ws.cell(row=rn, column=sev_idx).font = font
+    autofit(ws)
+
+
+def build_scan_excel(scan_name, scan_id, folder_name, status, csv_text):
+    wb = Workbook();  wb.remove(wb.active)
+    rows, fieldnames = [], []
+    if csv_text:
+        reader = csv.DictReader(io.StringIO(csv_text))
+        all_fields = reader.fieldnames or []
+        # Drop unwanted columns — Plugin ID, Protocol, Synopsis, See Also
+        fieldnames = [f for f in all_fields if f not in EXCLUDED_COLUMNS]
+        # Filter Risk=None at source; strip excluded columns from each row
+        rows = [
+            {k: v for k, v in r.items() if k not in EXCLUDED_COLUMNS}
+            for r in reader
+            if str(r.get("Risk", "") or "").strip().lower() not in ("none", "", "n/a", "-")
+        ]
+    _write_scan_summary(wb, scan_name, scan_id, folder_name, status, rows, fieldnames)
+    _write_findings_sheet(wb, rows, fieldnames)
+    return wb, rows, fieldnames
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONSOLIDATED EXCEL BUILDER  (Phase 2)
+# ══════════════════════════════════════════════════════════════════════════════
+def read_findings_from_xlsx(xlsx_path):
+    try:
+        wb = load_workbook(xlsx_path, read_only=True, data_only=True)
+    except Exception as e:
+        print(f"\n  ✗ Cannot open {os.path.basename(xlsx_path)}: {e}"); return [], []
+    ws_name = next((n for n in wb.sheetnames if n.lower() == "findings"), None)
+    if not ws_name: wb.close(); return [], []
+    raw = list(wb[ws_name].iter_rows(values_only=True));  wb.close()
+    if not raw: return [], []
+    all_fields = [str(h) if h is not None else "" for h in raw[0]]
+    # Drop excluded columns; determine indices to keep
+    keep_idx   = [i for i, h in enumerate(all_fields) if h not in EXCLUDED_COLUMNS]
+    fieldnames = [all_fields[i] for i in keep_idx]
+    # Determine Risk column index (within kept columns) for filtering
+    risk_idx   = next((i for i, h in enumerate(all_fields) if h.lower() in ("risk", "severity", "risk level")), None)
+    rows = []
+    for r in raw[1:]:
+        risk_val = str(r[risk_idx] or "").strip().lower() if risk_idx is not None else ""
+        if risk_val in ("none", "", "n/a", "-"):
+            continue
+        rows.append({all_fields[i]: (str(r[i]) if r[i] is not None else "") for i in keep_idx})
+    return fieldnames, rows
+
+
+def build_consolidated_excel(folder_name, file_data, portal_data=None):
+    """file_data: list of (filename, fieldnames, rows)"""
+    wb = Workbook();  wb.remove(wb.active)
+    all_rows, per_file_counts = [], []
+    seen_fields, seen_set = [], set()
+
+    for fname, fieldnames, rows in file_data:
+        for f in fieldnames:
+            if f not in seen_set: seen_fields.append(f);  seen_set.add(f)
+        counts  = count_severities(rows)
+        # Strip "Copy of" prefix for clean display in File Name column
+        display_name = strip_copy_of(fname)
+        for row in rows:
+            row["File Name"] = display_name;  all_rows.append(row)
+        per_file_counts.append({"file": display_name, **counts})
+
+    final_fields = ["File Name"] + [f for f in seen_fields if f != "File Name"]
+    all_rows.sort(key=lambda r: (r.get("File Name", ""), sev_sort_key(r.get("Risk", "None"))))
+
+    total_counts = {s: sum(fc[s] for fc in per_file_counts) for s in SEVERITY_ORDER}
+    # Unique-plugin total across all files (for header line)
+    unique_total = sum(total_counts[s] for s in SEVERITY_ORDER if s != "None")
+
+    # ── Summary sheet ──────────────────────────────────────────────────────
+    ws = wb.create_sheet("Summary")
+
+    # Column widths
+    ws.column_dimensions["A"].width = 8    # # column
+    ws.column_dimensions["B"].width = 65   # vuln names
+    ws.column_dimensions["C"].width = 45   # Closure Comments
+
+    # Title — no "Generated:" label, no extra info next to scan count
+    ws["A1"] = f"{folder_name} — Consolidated Scan Summary"
+    ws["A1"].font = TITLE_FONT
+    ws.merge_cells("A1:C1")
+    ws["A2"] = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}   |   Scans: {len(file_data)}"
+    ws["A2"].font = SUBTEXT_FONT
+    ws.merge_cells("A2:C2")
+    ws.append([])
+
+    # ── Block A: Version info (from portal file if provided) ───────────────
+    pd = portal_data or {}
+    dir_ver  = pd.get("director_version", "")
+    osp_ver  = pd.get("osspack_version",  "")
+    if dir_ver or osp_ver:
+        ws.cell(row=ws.max_row + 1, column=1, value="Version Information").font = Font(
+            bold=True, color="1F4E79", name="Arial", size=11)
+        for label, value in [("Director Version", dir_ver), ("OSSPack Version", osp_ver)]:
+            r = ws.max_row + 1
+            c1 = ws.cell(row=r, column=1, value=label)
+            c2 = ws.cell(row=r, column=2, value=value)
+            c1.font = BOLD_FONT;  c1.border = THIN_BORDER
+            c2.font = NORMAL_FONT;  c2.border = THIN_BORDER
+        ws.append([])
+        ws.append([])
+
+    # ── Block B: Unique vulnerability names + Closure Comments ─────────────
+    # Collect unique names from findings (deduplicated by exact name string)
+    sev_rank = {s: i for i, s in enumerate(SEVERITY_ORDER)}
+    name_sev: dict = {}   # name → worst severity seen (for sort only)
+    name_col = next((f for f in ["Name", "Plugin Name"] if f in seen_set), None)
+    if name_col:
+        for row in all_rows:
+            name = str(row.get(name_col, "") or "").strip()
+            sev  = str(row.get("Risk", "") or "").strip()
+            if not name:
+                continue
+            cur_rank = sev_rank.get(name_sev.get(name, "None"), 999)
+            new_rank = sev_rank.get(sev, 999)
+            if new_rank < cur_rank:
+                name_sev[name] = sev
+
+    # Merge portal-file names that aren't already in the findings
+    for pn in pd.get("vuln_names", []):
+        if pn not in name_sev:
+            name_sev[pn] = "Unknown"
+
+    # Sort: severity order first, then alphabetically — no duplicates possible
+    sorted_vulns = sorted(
+        name_sev.items(),
+        key=lambda x: (sev_rank.get(x[1], 998), x[0].lower())
+    )
+
+    vuln_hdr_row = ws.max_row + 1
+    vuln_headers = ["#", "Unique Vulnerability Name", "Closure Comments"]
+    ws.append(vuln_headers)
+    style_header_row(ws, vuln_hdr_row, len(vuln_headers))
+
+    for idx, (vname, _vsev) in enumerate(sorted_vulns, start=1):
+        r = ws.max_row + 1
+        c_num = ws.cell(row=r, column=1, value=idx)
+        c_num.font      = NORMAL_FONT
+        c_num.border    = THIN_BORDER
+        c_num.alignment = Alignment(horizontal="center", vertical="center")
+        c_name = ws.cell(row=r, column=2, value=vname)
+        c_name.font      = NORMAL_FONT
+        c_name.border    = THIN_BORDER
+        c_name.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        c_com = ws.cell(row=r, column=3, value="")
+        c_com.font      = NORMAL_FONT
+        c_com.border    = THIN_BORDER
+        c_com.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.row_dimensions[r].height = 30
+
+    # Freeze panes below the vuln table header for easy scrolling
+    ws.freeze_panes = f"A{vuln_hdr_row + 1}"
+
+    # ── Breakdown sheet — Scan Severity Breakdown table ─────────────────────
+    ws_bd = wb.create_sheet("Breakdown")
+    ws_bd.column_dimensions["A"].width = 55
+    ws_bd.column_dimensions["B"].width = 14
+    for i in range(len(SEVERITY_DISPLAY)):
+        ws_bd.column_dimensions[get_column_letter(3 + i)].width = 12
+
+    ws_bd["A1"] = f"{folder_name} — Scan Severity Breakdown"
+    ws_bd["A1"].font = TITLE_FONT
+    ncols_hdr = 2 + len(SEVERITY_DISPLAY)
+    ws_bd.merge_cells(f"A1:{get_column_letter(ncols_hdr)}1")
+    ws_bd["A2"] = f"Unique Vulnerabilities: {unique_total}   |   Total Rows: {len(all_rows)}"
+    ws_bd["A2"].font = SUBTEXT_FONT
+    ws_bd.merge_cells(f"A2:{get_column_letter(ncols_hdr)}2")
+    ws_bd.append([])
+
+    headers = ["File Name", "Unique Plugins"] + SEVERITY_DISPLAY
+    ws_bd.append(headers);  style_header_row(ws_bd, ws_bd.max_row, len(headers))
+
+    for fc in per_file_counts:
+        row_vals = [fc["file"], sum(fc[s] for s in SEVERITY_DISPLAY)]
+        for sev in SEVERITY_DISPLAY: row_vals.append(fc[sev])
+        ws_bd.append(row_vals);  rn = ws_bd.max_row
+        ws_bd.cell(row=rn, column=1).font   = NORMAL_FONT
+        ws_bd.cell(row=rn, column=1).border = THIN_BORDER
+        ws_bd.cell(row=rn, column=2).font   = BOLD_FONT
+        ws_bd.cell(row=rn, column=2).border = THIN_BORDER
+        ws_bd.cell(row=rn, column=2).alignment = Alignment(horizontal="center")
+        for col_off, sev in enumerate(SEVERITY_DISPLAY, start=3):
+            cell = ws_bd.cell(row=rn, column=col_off)
+            fill, font = sev_fill(sev)
+            cell.fill = fill;  cell.font = font;  cell.border = THIN_BORDER
+            cell.alignment = Alignment(horizontal="center")
+
+    # Totals row
+    ws_bd.append([])
+    total_row = ["TOTAL", sum(total_counts[s] for s in SEVERITY_DISPLAY)] + [total_counts[s] for s in SEVERITY_DISPLAY]
+    ws_bd.append(total_row);  rn = ws_bd.max_row
+    for c in range(1, len(total_row) + 1):
+        cell = ws_bd.cell(row=rn, column=c)
+        cell.font = Font(bold=True, name="Arial", size=10, color="FFFFFF")
+        cell.fill = HEADER_FILL;  cell.border = THIN_BORDER
+        cell.alignment = Alignment(horizontal="center")
+    ws_bd.freeze_panes = "A5"
+
+    # ── Findings sheet ─────────────────────────────────────────────────────
+    ws2 = wb.create_sheet("Findings")
+    if not final_fields or not all_rows:
+        ws2["A1"] = "No findings data.";  return wb
+
+    # Fix column order: Plugin Output last
+    final_fields = order_fields(final_fields)
+    sev_col = final_fields.index("Risk") + 1       if "Risk"      in final_fields else None
+    fn_col  = final_fields.index("File Name") + 1  if "File Name" in final_fields else None
+
+    ws2.append(final_fields);  style_header_row(ws2, 1, len(final_fields));  ws2.freeze_panes = "A2"
+
+    # Sort by severity only — Critical first across all files
+    all_rows.sort(key=lambda r: sev_sort_key(r.get("Risk", "None")))
+
+    for row in all_rows:
+        ws2.append([row.get(f, "") for f in final_fields])
+        rn = ws2.max_row
+        ws2.row_dimensions[rn].height = 40
+        for c in range(1, len(final_fields) + 1):
+            cell           = ws2.cell(row=rn, column=c)
+            cell.font      = NORMAL_FONT
+            cell.border    = THIN_BORDER
+            cell.alignment = _DATA_ALIGN_OBJ
+        if fn_col:  ws2.cell(row=rn, column=fn_col).font = BOLD_FONT
+        if sev_col:
+            fill, font = sev_fill((row.get("Risk") or "None").strip())
+            ws2.cell(row=rn, column=sev_col).fill = fill
+            ws2.cell(row=rn, column=sev_col).font = font
+    autofit(ws2)
+    return wb
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PDF MERGE  (Phase 2)
+# ══════════════════════════════════════════════════════════════════════════════
+def merge_pdfs(pdf_files, output_path):
+    try:
+        from pypdf import PdfWriter, PdfReader
+    except ImportError:
+        try:    from PyPDF2 import PdfWriter, PdfReader
+        except: raise ImportError("pypdf not installed — run: pip3 install pypdf")
+    writer = PdfWriter()
+    for p in pdf_files:
+        for page in PdfReader(p).pages: writer.add_page(page)
+    with open(output_path, "wb") as f: writer.write(f)
+
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PORTAL DATA PARSER
+# ══════════════════════════════════════════════════════════════════════════════
+def parse_portal_file(path):
+    """
+    Reads a plain-text file you paste from the Versa portal.
+    Expected format (loose — all fields are optional):
+
+        Director version details : versa-director-20250710-...-22.1.4-B
+        OSSPACK Version : 20260108
+
+        Unique Vulnerabilities
+        Apache Log4j 2.0-beta9 < 2.25.3 MitM
+        Apache Tomcat 9.0.0.M1 < 9.0.108
+        ...
+
+    Lines before "Unique Vulnerabilities" are scanned for key: value pairs.
+    Lines after that header (non-blank) are treated as vulnerability names.
+
+    Returns:
+        {
+          "director_version": str,
+          "osspack_version":  str,
+          "vuln_names":       [str, ...]   # in file order
+        }
+    """
+    result = {"director_version": "", "osspack_version": "", "vuln_names": []}
+    if not path or not os.path.isfile(path):
+        return result
+
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [l.rstrip() for l in f]
+    except Exception as e:
+        print(f"  ⚠  Could not read portal file: {e}")
+        return result
+
+    in_vulns = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        low = stripped.lower()
+
+        # Section header
+        if low.startswith("unique vulnerabilit"):
+            in_vulns = True
+            continue
+
+        if in_vulns:
+            result["vuln_names"].append(stripped)
+            continue
+
+        # Key : value pairs before the vuln section
+        if ":" in stripped:
+            key, _, val = stripped.partition(":")
+            key_low = key.strip().lower()
+            val = val.strip()
+            # Strip parenthetical suffixes like "(Director version details)"
+            val = re.sub(r'\s*\(.*?\)\s*$', '', val).strip()
+            if "director" in key_low and "version" in key_low:
+                result["director_version"] = val
+            elif "osspack" in key_low or "spack" in key_low:
+                result["osspack_version"] = val
+
+    return result
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PHASE 1 — EXPORT FROM NESSUS
+# ══════════════════════════════════════════════════════════════════════════════
+def run_phase1(cfg, folder_filter=None, scan_ids=None):
+    base_url = cfg["base_url"];  root_dir = cfg["output_dir"]
+    do_xlsx  = cfg["format"] in ("xlsx", "both")
+    do_pdf   = cfg["format"] in ("pdf",  "both")
+
+    print(f"\n  Connecting to {base_url} ...")
+    try:
+        hdrs, token = nessus_ensure_login(cfg)
+    except Exception as e:
+        print(f"  ✗ {e}\n");  return {}
+    print("  ✓ Logged in\n")
+
+    folder_data = defaultdict(list)
+    try:
+        folders, scans = fetch_scans(base_url, hdrs)
+        if not scans: print("  ✗ No scans found."); return {}
+
+        folder_scans = defaultdict(list)
+        for scan in scans:
+            fid = scan.get("folder_id")
+            folder_scans[folders.get(fid, f"folder_{fid}")].append(scan)
+
+        # Restrict to a single folder if requested
+        if folder_filter:
+            if folder_filter not in folder_scans:
+                print(f"  ✗ Folder '{folder_filter}' not found on server.");  return {}
+            folder_scans = {folder_filter: folder_scans[folder_filter]}
+            scans = folder_scans[folder_filter]
+
+        # Restrict to specific scan IDs if requested (e.g. user hand-picked scans)
+        if scan_ids:
+            for fname in list(folder_scans.keys()):
+                folder_scans[fname] = [s for s in folder_scans[fname] if s["id"] in scan_ids]
+                if not folder_scans[fname]:
+                    del folder_scans[fname]
+            scans = [s for s in scans if s["id"] in scan_ids]
+            if not scans:
+                print("  ✗ None of the selected scans were found on server.");  return {}
+
+        completed   = [s for s in scans if s.get("status") in ("completed", "imported")]
+        tasks_each  = (1 if do_xlsx else 0) + (1 if do_pdf else 0)
+        overall     = make_bar(len(completed) * tasks_each, "  Overall", position=0, colour="green", unit="task")
+
+        print(f"  Folders : {len(folder_scans)}")
+        print(f"  Scans   : {len(scans)}  ({len(completed)} eligible, {len(scans)-len(completed)} skipped)\n")
+
+        for folder_name, scan_list in folder_scans.items():
+            folder_path = os.path.join(root_dir, safe_name(folder_name))
+            os.makedirs(folder_path, exist_ok=True)
+            eligible = sum(1 for s in scan_list if s.get("status") in ("completed", "imported"))
+            print(f"\n  📁 {folder_name}  ({eligible}/{len(scan_list)} eligible)")
+
+            for scan in scan_list:
+                scan_id   = scan["id"]
+                scan_name = scan.get("name", f"scan_{scan_id}")
+                status    = scan.get("status", "unknown")
+                modified  = datetime.fromtimestamp(scan.get("last_modification_date", 0)).strftime("%Y%m%d")
+                base      = safe_name(f"{strip_copy_of(scan_name)}_{modified}")
+
+                if status not in ("completed", "imported"):
+                    print(f"     ⚠  Skipping '{scan_name}' — {status}");  continue
+
+                overall.write(f"\n     ↳ [{scan_id}] {scan_name}")
+                fieldnames, rows, pdf_path, scan_ok = [], [], None, False
+
+                if do_xlsx:
+                    try:
+                        overall.set_postfix_str(f"xlsx › {scan_name[:25]}")
+                        csv_text  = export_scan_csv(base_url, hdrs, scan_id, scan_name)
+                        row_count = max(0, csv_text.count("\n") - 1)
+                        if cfg["skip_empty"] and row_count == 0:
+                            print(f"       [xlsx] 0 findings — skipped")
+                        else:
+                            wb, rows, fieldnames = build_scan_excel(scan_name, scan_id, folder_name, status, csv_text)
+                            wb.save(os.path.join(folder_path, f"{base}.xlsx"))
+                            print(f"       [xlsx] ✓  {row_count} findings saved")
+                            scan_ok = True
+                    except Exception as e: print(f"       [xlsx] ✗  {e}")
+                    overall.update(1)
+
+                if do_pdf:
+                    try:
+                        overall.set_postfix_str(f"pdf  › {scan_name[:25]}")
+                        pdf_bytes = export_scan_pdf(base_url, hdrs, scan_id, scan_name, cfg["pdf_chapters"])
+                        pdf_path  = os.path.join(folder_path, f"{base}.pdf")
+                        with open(pdf_path, "wb") as f: f.write(pdf_bytes)
+                        print(f"       [pdf]  ✓  {len(pdf_bytes)//1024} KB saved")
+                        scan_ok = True
+                    except Exception as e: print(f"       [pdf]  ✗  {e}")
+                    overall.update(1)
+
+                if scan_ok:
+                    folder_data[folder_name].append({
+                        "filename": f"{base}.xlsx", "fieldnames": fieldnames,
+                        "rows": rows, "pdf_path": pdf_path,
+                    })
+
+        overall.set_postfix_str("complete");  overall.close()
+        print(f"\n\n  Phase 1 complete.\n")
+    except Exception as e:
+        print(f"\n  ✗ Phase 1 error: {e}")
+    return folder_data
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PHASE 2 — CONSOLIDATE
+# ══════════════════════════════════════════════════════════════════════════════
+def run_phase2_memory(folder_data, con_root, do_xlsx, do_pdf, portal_data=None):
+    folders    = sorted(folder_data.keys())
+    tasks_each = (1 if do_xlsx else 0) + (1 if do_pdf else 0)
+    overall    = make_bar(len(folders) * tasks_each, "  Consolidating", position=0, colour="magenta", unit="folder")
+
+    for folder_name in folders:
+        entries    = folder_data[folder_name]
+        folder_dst = os.path.join(con_root, safe_name(folder_name))
+        os.makedirs(folder_dst, exist_ok=True)
+        overall.write(f"\n  📁 {folder_name}  ({len(entries)} scan(s))")
+
+        if do_xlsx:
+            overall.set_postfix_str(f"xlsx › {folder_name[:25]}")
+            xlsx_data = [(e["filename"], e["fieldnames"], e["rows"]) for e in entries if e.get("fieldnames")]
+            if xlsx_data:
+                try:
+                    cur = make_bar(len(xlsx_data), f"     Building [{folder_name[:20]}]",
+                                   position=1, colour="cyan", unit="scan", leave=False)
+                    verified = []
+                    for item in xlsx_data:
+                        cur.set_postfix_str(item[0][:30])
+                        verified.append(item);  cur.update(1)
+                    cur.close()
+                    wb = build_consolidated_excel(folder_name, verified, portal_data=portal_data)
+                    out_name = safe_name(f"{folder_name}_consolidated.xlsx")
+                    wb.save(os.path.join(folder_dst, out_name))
+                    overall.write(f"     [xlsx] ✓  {out_name}")
+                except Exception as e: overall.write(f"     [xlsx] ✗  {e}")
+            else: overall.write(f"     [xlsx] ⚠  No findings data")
+            overall.update(1)
+
+        if do_pdf:
+            overall.set_postfix_str(f"pdf  › {folder_name[:25]}")
+            pdf_paths = [e["pdf_path"] for e in entries if e.get("pdf_path")]
+            if pdf_paths:
+                try:
+                    cur = make_bar(len(pdf_paths), f"     Merging  [{folder_name[:20]}]",
+                                   position=1, colour="cyan", unit="file", leave=False)
+                    for p in pdf_paths:
+                        cur.set_postfix_str(os.path.basename(p)[:30])
+                        cur.update(1)
+                    cur.close()
+                    out_name = safe_name(f"{folder_name}_consolidated.pdf")
+                    out_path = os.path.join(folder_dst, out_name)
+                    merge_pdfs(pdf_paths, out_path)
+                    overall.write(f"     [pdf]  ✓  {out_name}  ({os.path.getsize(out_path)//1024} KB)")
+                except Exception as e: overall.write(f"     [pdf]  ✗  {e}")
+            else: overall.write(f"     [pdf]  ⚠  No PDFs to merge")
+            overall.update(1)
+
+    overall.set_postfix_str("complete");  overall.close()
+    print(f"\n  Phase 2 complete.\n")
+
+
+def run_phase2_disk(reports_dir, con_root, do_xlsx, do_pdf, portal_data=None):
+    folder_entries = sorted(
+        [e for e in os.scandir(reports_dir) if e.is_dir() and e.name not in ("consolidated_reports","xls","pdf")],
+        key=lambda e: e.name.lower()
+    )
+    if not folder_entries: print("  ✗ No subfolders found."); return
+
+    tasks_each = (1 if do_xlsx else 0) + (1 if do_pdf else 0)
+    overall    = make_bar(len(folder_entries) * tasks_each, "  Consolidating", position=0, colour="magenta", unit="folder")
+
+    for entry in folder_entries:
+        folder_name = entry.name
+        folder_dst  = os.path.join(con_root, folder_name)
+        os.makedirs(folder_dst, exist_ok=True)
+        xlsx_files = sorted([os.path.join(entry.path, f) for f in os.listdir(entry.path) if f.endswith(".xlsx")])
+        pdf_files  = sorted([os.path.join(entry.path, f) for f in os.listdir(entry.path) if f.endswith(".pdf")])
+        overall.write(f"\n  📁 {folder_name}  (xlsx: {len(xlsx_files)}, pdf: {len(pdf_files)})")
+
+        if do_xlsx:
+            overall.set_postfix_str(f"xlsx › {folder_name[:25]}")
+            if xlsx_files:
+                try:
+                    file_data = []
+                    cur = make_bar(len(xlsx_files), f"     Reading [{folder_name[:20]}]",
+                                   position=1, colour="cyan", unit="file", leave=False)
+                    for p in xlsx_files:
+                        cur.set_postfix_str(os.path.basename(p)[:30])
+                        fn, rows = read_findings_from_xlsx(p)
+                        file_data.append((os.path.basename(p), fn, rows))
+                        cur.update(1)
+                    cur.close()
+                    overall.write(f"     [xlsx] Building consolidated workbook ({len(file_data)} scans)...")
+                    wb = build_consolidated_excel(folder_name, file_data, portal_data=portal_data)
+                    out_name = safe_name(f"{folder_name}_consolidated.xlsx")
+                    wb.save(os.path.join(folder_dst, out_name))
+                    overall.write(f"     [xlsx] ✓  {out_name}")
+                except Exception as e: overall.write(f"     [xlsx] ✗  {e}")
+            else: overall.write(f"     [xlsx] ⚠  No xlsx files")
+            overall.update(1)
+
+        if do_pdf:
+            overall.set_postfix_str(f"pdf  › {folder_name[:25]}")
+            if pdf_files:
+                try:
+                    cur = make_bar(len(pdf_files), f"     Merging  [{folder_name[:20]}]",
+                                   position=1, colour="cyan", unit="file", leave=False)
+                    for p in pdf_files:
+                        cur.set_postfix_str(os.path.basename(p)[:30])
+                        cur.update(1)
+                    cur.close()
+                    out_name = safe_name(f"{folder_name}_consolidated.pdf")
+                    out_path = os.path.join(folder_dst, out_name)
+                    merge_pdfs(pdf_files, out_path)
+                    overall.write(f"     [pdf]  ✓  {out_name}  ({os.path.getsize(out_path)//1024} KB)")
+                except Exception as e: overall.write(f"     [pdf]  ✗  {e}")
+            else: overall.write(f"     [pdf]  ⚠  No PDF files")
+            overall.update(1)
+
+    overall.set_postfix_str("complete");  overall.close()
+    print(f"\n  Phase 2 complete.\n")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PHASE 3 HELPERS — column detection, clean, dedup, summary update
+# ══════════════════════════════════════════════════════════════════════════════
+def find_col(header_row, *names):
+    for idx, cell in enumerate(header_row, start=1):
+        if str(cell.value or "").strip().lower() in [n.lower() for n in names]:
+            return idx
+    return None
+
+
+def find_risk_col(header_row):
+    return find_col(header_row, "risk", "severity", "risk level") or 5
+
+
+def is_none_risk(value):
+    if value is None: return True
+    return str(value).strip().lower() in ("none", "", "n/a", "-")
+
+
+def build_dedup_key(row_cells, key_cols):
+    parts = []
+    for col in key_cols:
+        val = str(row_cells[col - 1].value or "").strip().lower() if (col and col <= len(row_cells)) else ""
+        parts.append(val)
+    return tuple(parts)
+
+
+def process_findings_sheet(ws, xlsx_path):
+    all_rows = list(ws.iter_rows(values_only=False))
+    if not all_rows: return {"before": 0, "none_removed": 0, "dups_removed": 0, "kept": 0, "severity_counts": {}}
+
+    header_row  = all_rows[0]
+    data_rows   = all_rows[1:]
+    rows_before = len(data_rows)
+    risk_col    = find_risk_col(header_row)
+    key_cols    = [find_col(header_row, h) for h in DEDUP_KEY_HEADERS]
+
+    # Single pass: deduplicate only (Risk=None already excluded at export time)
+    none_removed = 0   # kept for stats dict compatibility
+    seen, kept_rows, dups_removed = set(), [], 0
+    for row in data_rows:
+        key = build_dedup_key(row, key_cols)
+        if key in seen: dups_removed += 1
+        else: seen.add(key);  kept_rows.append(row)
+
+    # Count unique Plugin IDs per severity (matches Nessus UI exactly)
+    plugin_col  = find_col(header_row, "Plugin ID", "plugin id", "pluginid")
+    sev_counts  = {s: 0 for s in SEVERITY_ORDER if s != "None"}
+    seen_plugin = set()   # (plugin_id, severity) already counted
+    for row in kept_rows:
+        sev       = str(row[risk_col - 1].value or "").strip() if risk_col <= len(row) else ""
+        plugin_id = str(row[plugin_col - 1].value or "").strip() if (plugin_col and plugin_col <= len(row)) else ""
+        if plugin_id:
+            key = (plugin_id, sev)
+            if key in seen_plugin:
+                continue
+            seen_plugin.add(key)
+        if sev in sev_counts:
+            sev_counts[sev] += 1
+
+    if (none_removed + dups_removed) == 0:
+        return {"before": rows_before, "none_removed": 0, "dups_removed": 0,
+                "kept": rows_before, "severity_counts": sev_counts}
+
+    # Rewrite sheet — apply alignment, wrap text, row height, sev colour
+    fname    = os.path.basename(xlsx_path)
+    file_bar = make_bar(len(kept_rows), f"    Writing  [{fname[:33]}]", position=1,
+                        colour="cyan", unit="row", leave=False)
+    ws.delete_rows(2, ws.max_row)
+
+    for row_data in kept_rows:
+        new_idx = ws.max_row + 1
+        ws.row_dimensions[new_idx].height = 40
+        for col_idx, src_cell in enumerate(row_data, start=1):
+            dest           = ws.cell(row=new_idx, column=col_idx)
+            dest.value     = src_cell.value
+            dest.font      = NORMAL_FONT
+            dest.border    = THIN_BORDER
+            dest.alignment = _DATA_ALIGN_OBJ
+            if col_idx == risk_col:
+                sev = str(src_cell.value or "").strip()
+                if sev in SEVERITY_COLORS:
+                    fill, font = sev_fill(sev);  dest.fill = fill;  dest.font = font
+        file_bar.update(1)
+    file_bar.close()
+
+    return {"before": rows_before, "none_removed": none_removed,
+            "dups_removed": dups_removed, "kept": len(kept_rows), "severity_counts": sev_counts}
+
+
+def update_summary_sheet(wb, stats):
+    """No-op — Summary sheet is fully built in Phase 2. Phase 3 does not append to it."""
+    pass
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PHASE 3 — SORT (flat) + CLEAN + DEDUP
+# ══════════════════════════════════════════════════════════════════════════════
+def sort_files_flat(source_dir, out_root):
+    """Copy all xlsx → out_root/xls/  and  all pdf → out_root/pdf/  (NO subfolders)."""
+    xls_root = os.path.join(out_root, "xls")
+    pdf_root = os.path.join(out_root, "pdf")
+    os.makedirs(xls_root, exist_ok=True)
+    os.makedirs(pdf_root, exist_ok=True)
+
+    xlsx_files, pdf_files = [], []
+    for root, dirs, files in os.walk(source_dir):
+        dirs[:] = [d for d in dirs if d not in ("xls", "pdf")]
+        for fname in sorted(files):
+            abs_path = os.path.join(root, fname)
+            if fname.lower().endswith(".xlsx"): xlsx_files.append((abs_path, fname))
+            elif fname.lower().endswith(".pdf"): pdf_files.append((abs_path, fname))
+
+    total = len(xlsx_files) + len(pdf_files)
+    if total == 0:
+        print("  ⚠  No xlsx or pdf files found.");  return xls_root, pdf_root, []
+
+    print(f"\n  Found {len(xlsx_files)} xlsx  +  {len(pdf_files)} pdf  files\n")
+    overall     = make_bar(total, "  Sorting files", position=0, colour="green", unit="file")
+    copied_xlsx = []
+
+    for abs_src, fname in xlsx_files:
+        dest = os.path.join(xls_root, fname)
+        # Handle filename collisions by appending parent folder name
+        if os.path.exists(dest):
+            parent = os.path.basename(os.path.dirname(abs_src))
+            name, ext = os.path.splitext(fname)
+            dest = os.path.join(xls_root, f"{name}__{safe_name(parent)}{ext}")
+        shutil.copy2(abs_src, dest)
+        overall.set_postfix_str(f"xlsx › {fname[:30]}")
+        overall.update(1);  copied_xlsx.append(dest)
+
+    for abs_src, fname in pdf_files:
+        dest = os.path.join(pdf_root, fname)
+        if os.path.exists(dest):
+            parent = os.path.basename(os.path.dirname(abs_src))
+            name, ext = os.path.splitext(fname)
+            dest = os.path.join(pdf_root, f"{name}__{safe_name(parent)}{ext}")
+        shutil.copy2(abs_src, dest)
+        overall.set_postfix_str(f"pdf  › {fname[:30]}")
+        overall.update(1)
+
+    overall.set_postfix_str("done");  overall.close()
+    print(f"\n  ✓ xlsx → {xls_root}  ({len(copied_xlsx)} files)")
+    print(f"  ✓ pdf  → {pdf_root}\n")
+    return xls_root, pdf_root, copied_xlsx
+
+
+def clean_all_xlsx(xlsx_paths):
+    if not xlsx_paths: print("  ⚠  No xlsx files to process."); return
+    overall = make_bar(len(xlsx_paths), "  Cleaning xlsx", position=0, colour="magenta", unit="file")
+    totals  = {"before": 0, "none_removed": 0, "dups_removed": 0, "kept": 0, "errors": 0}
+
+    for xlsx_path in xlsx_paths:
+        fname = os.path.basename(xlsx_path)
+        overall.set_postfix_str(f"{fname[:35]}")
+        try:
+            wb = load_workbook(xlsx_path)
+            findings_ws = next(
+                (wb[n] for n in wb.sheetnames if n.lower() == "findings"),
+                wb[wb.sheetnames[1]] if len(wb.sheetnames) > 1 else None,
+            )
+            if findings_ws is None:
+                print(f"\n    ⚠  {fname} — no Findings sheet, skipping")
+                overall.update(1);  continue
+
+            stats = process_findings_sheet(findings_ws, xlsx_path)
+            update_summary_sheet(wb, stats)
+            wb.save(xlsx_path);  wb.close()
+
+            for k in ("before", "none_removed", "dups_removed", "kept"):
+                totals[k] += stats[k]
+
+            sev   = stats.get("severity_counts", {})
+            dedup = f"{stats['dups_removed']} duplicates removed" if stats["dups_removed"] else "no duplicates"
+            overall.write(f"    ✓ {fname}  |  Rows: {stats['before']} → {stats['kept']}  ({dedup})"
+                          f"  |  C:{sev.get('Critical',0)} H:{sev.get('High',0)}"
+                          f" M:{sev.get('Medium',0)} L:{sev.get('Low',0)}")
+
+        except Exception as e:
+            overall.write(f"    ✗ {fname}  —  ERROR: {e}");  totals["errors"] += 1
+        overall.update(1)
+
+    overall.set_postfix_str("done");  overall.close()
+    print()
+    divider("─")
+    print("  Clean & Dedup Summary")
+    divider("─")
+    print(f"  Files processed  : {len(xlsx_paths)}")
+    print(f"  Rows before dedup: {totals['before']}")
+    print(f"  Duplicates removed: {totals['dups_removed']}")
+    print(f"  Rows kept         : {totals['kept']}")
+    if totals["errors"]: print(f"  Errors                : {totals['errors']}")
+    divider("─")
+
+
+def run_phase3(con_root, out_root, do_xlsx, do_pdf, copied_xlsx_from_phase2=None):
+    """Sort consolidated files flat + clean/dedup all xlsx."""
+    print()
+    divider("─")
+    print("  PHASE 3 — Sort flat + Clean + Deduplicate")
+    divider("─")
+
+    xls_dir, pdf_dir, copied_xlsx = sort_files_flat(con_root, out_root)
+
+    # Use in-memory list if coming straight from phase 2, else use disk copies
+    to_clean = copied_xlsx_from_phase2 if copied_xlsx_from_phase2 else copied_xlsx
+
+    if do_xlsx and to_clean:
+        print()
+        divider("─")
+        print(f"  Cleaning {len(to_clean)} xlsx file(s)")
+        divider("─")
+        clean_all_xlsx(to_clean)
+
+    return xls_dir, pdf_dir
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SETTINGS MENU
+# ══════════════════════════════════════════════════════════════════════════════
+def settings_menu(cfg):
+    while True:
+        print()
+        divider("─")
+        print("  Settings")
+        divider("─")
+        print(f"  1. Format           : {cfg['format'].upper()}")
+        print(f"  2. PDF chapters     : {cfg['pdf_chapters']}")
+        print(f"  3. Output directory : {cfg['output_dir']}")
+        print(f"  4. Skip empty scans : {'Yes' if cfg['skip_empty'] else 'No'}")
+        print(f"  5. Back")
+        divider("─")
+        c = ask("  Option", default="5")
+        if c == "1":
+            cfg["format"] = ask_choice("Export format:",
+                [("both","Excel + PDF"), ("xlsx","Excel only"), ("pdf","PDF only")], default=cfg["format"])
+        elif c == "2":
+            print("\n  Available PDF chapters:")
+            for k, (val, label) in PDF_CHAPTER_OPTIONS.items(): print(f"    {k}. {label}")
+            raw = ask("  Enter numbers separated by commas (e.g. 1,2)", default="2")
+            chapters = [PDF_CHAPTER_OPTIONS[x.strip()][0] for x in raw.split(",") if x.strip() in PDF_CHAPTER_OPTIONS]
+            if chapters: cfg["pdf_chapters"] = ",".join(chapters);  print(f"  ✓ Set to: {cfg['pdf_chapters']}")
+            else: print("  ✗ Invalid — keeping current")
+        elif c == "3":
+            val = ask("  Output directory", default=cfg["output_dir"])
+            cfg["output_dir"] = os.path.abspath(val)
+        elif c == "4":
+            cfg["skip_empty"] = not cfg["skip_empty"]
+            print(f"  ✓ Skip empty scans → {'Yes' if cfg['skip_empty'] else 'No'}")
+        elif c == "5": break
+        else: print("  ✗ Invalid option")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SCAN LAUNCHER
+# ══════════════════════════════════════════════════════════════════════════════
+def scan_launcher_menu(cfg):
+    """
+    List folders → pick one → list scans → pick multiple → launch them now.
+    Type 'b'/'back' at any prompt to step back instead of quitting.
+    """
+    print()
+    divider("─")
+    print("  Scan Launcher")
+    divider("─")
+
+    try:
+        hdrs, token = nessus_ensure_login(cfg)
+    except Exception as e:
+        print(f"  ✗ {e}");  return
+
+    base_url = cfg["base_url"]
+    STEP_FOLDER, STEP_SCANS, STEP_CONFIRM = range(3)
+    step = STEP_FOLDER
+    selected_folder, scans_in_folder, chosen = None, [], []
+
+    while True:
+        try:
+            if step == STEP_FOLDER:
+                folder_list = list_folders_with_counts(base_url, hdrs)
+                if not folder_list:
+                    print("  ✗ No folders found.");  return
+                print()
+                for i, (fname, count) in enumerate(folder_list, 1):
+                    print(f"    {i:>3}. {fname}  ({count} scan{'s' if count != 1 else ''})")
+                print()
+                raw = ask("  Enter folder number", default="1", allow_back=True)
+                if raw == BACK:
+                    return
+                if not raw.isdigit() or not (1 <= int(raw) <= len(folder_list)):
+                    print(f"  ✗ Enter a number between 1 and {len(folder_list)}");  continue
+
+                selected_folder = folder_list[int(raw) - 1][0]
+                scans_in_folder = list_scans_in_folder(base_url, hdrs, selected_folder)
+                if not scans_in_folder:
+                    print(f"  ✗ No scans found in '{selected_folder}'.");  continue
+                step = STEP_SCANS
+                continue
+
+            if step == STEP_SCANS:
+                print(f"\n  📁 {selected_folder}\n")
+                for i, (sid, sname, status) in enumerate(scans_in_folder, 1):
+                    print(f"    {i:>3}. {strip_copy_of(sname)}  [{status}]")
+                print()
+                raw_sel = ask("  Scan number(s) to launch — comma/range, or 'all'",
+                              default="all", allow_back=True)
+                if raw_sel == BACK:
+                    step = STEP_FOLDER;  continue
+                indices = parse_number_selection(raw_sel, len(scans_in_folder))
+                if not indices:
+                    print("  ✗ No valid scan numbers selected.");  continue
+                chosen = [scans_in_folder[i - 1] for i in indices]
+                step = STEP_CONFIRM
+                continue
+
+            if step == STEP_CONFIRM:
+                print(f"\n  About to launch {len(chosen)} scan(s):")
+                for sid, sname, status in chosen:
+                    print(f"    • {strip_copy_of(sname)}")
+                confirm = ask("\n  Proceed? (y/n)", default="y", allow_back=True)
+                if confirm == BACK:
+                    step = STEP_SCANS;  continue
+                if confirm.lower() not in ("y", "yes"):
+                    print("  Cancelled.");  return
+
+                print()
+                bar = make_bar(len(chosen), "  Launching", position=0, colour="green", unit="scan")
+                launched, failed = 0, 0
+                for sid, sname, status in chosen:
+                    try:
+                        uuid = launch_scan(base_url, hdrs, sid)
+                        _SCAN_CACHE.pop(base_url, None)   # invalidate cache after launch
+                        bar.write(f"    ✓ {strip_copy_of(sname)}  (uuid: {uuid[:8]}...)")
+                        launched += 1
+                    except Exception as e:
+                        bar.write(f"    ✗ {strip_copy_of(sname)}  —  {e}")
+                        failed += 1
+                    bar.update(1)
+                bar.close()
+
+                print()
+                divider("─")
+                print(f"  Launched: {launched}   Failed: {failed}")
+                divider("─")
+                return
+
+        except Exception as e:
+            print(f"  ✗ Error: {e}")
+            return
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SCAN SCHEDULER
+# ══════════════════════════════════════════════════════════════════════════════
+def scan_scheduler_menu(cfg):
+    """
+    Multi-step wizard to schedule scans in Nessus.
+    Type 'b'/'back' at any prompt to step back instead of quitting the script.
+
+    Three ways to find scans:
+      1. Browse by folder (original flow)
+      2. List every scan on the server, regardless of folder
+      3. Search scans by name (substring match), regardless of folder
+    Either way you land on the same scan-selection → rrule → starttime →
+    timezone → confirm pipeline.
+    """
+    print()
+    divider("─")
+    print("  Scan Scheduler")
+    divider("─")
+
+    try:
+        hdrs, token = nessus_ensure_login(cfg)
+    except Exception as e:
+        print(f"  ✗ {e}");  return
+
+    base_url = cfg["base_url"]
+    (STEP_SOURCE, STEP_FOLDER, STEP_SCANS, STEP_RRULE,
+     STEP_STARTTIME, STEP_TZ, STEP_CONFIRM) = range(7)
+    step = STEP_SOURCE
+
+    selected_folder = None      # set only when browsing by folder
+    candidates      = []        # [(scan_id, scan_name, status, folder_name), ...]
+    chosen          = []
+    rrule = freq_desc = starttime = time_desc = tz = None
+
+    while True:
+        try:
+            if step == STEP_SOURCE:
+                print()
+                print("  How do you want to find scans?")
+                print("    1. Browse by folder")
+                print("    2. List all scans")
+                print("    3. Search scans by name")
+                print("    4. Back to main menu")
+                src = ask("  Choice", default="1")
+                if src == "1":
+                    step = STEP_FOLDER
+                elif src == "2":
+                    candidates = list_all_scans(base_url, hdrs)
+                    if not candidates:
+                        print("  ✗ No scans found on server.");  continue
+                    selected_folder = None
+                    step = STEP_SCANS
+                elif src == "3":
+                    kw = ask("  Search keyword", default="", allow_back=True)
+                    if kw == BACK: continue
+                    if not kw.strip():
+                        print("  ✗ Enter a keyword to search.");  continue
+                    candidates = search_scans(base_url, hdrs, kw)
+                    if not candidates:
+                        print(f"  ✗ No scans matching '{kw}'.");  continue
+                    selected_folder = None
+                    step = STEP_SCANS
+                elif src == "4":
+                    return
+                else:
+                    print("  ✗ Invalid option")
+                continue
+
+            if step == STEP_FOLDER:
+                folder_list = list_folders_with_counts(base_url, hdrs)
+                if not folder_list:
+                    print("  ✗ No folders found.");  step = STEP_SOURCE;  continue
+                print()
+                for i, (fname, count) in enumerate(folder_list, 1):
+                    print(f"    {i:>3}. {fname}  ({count} scan{'s' if count != 1 else ''})")
+                print()
+                raw = ask("  Enter folder number", default="1", allow_back=True)
+                if raw == BACK:
+                    step = STEP_SOURCE;  continue
+                if not raw.isdigit() or not (1 <= int(raw) <= len(folder_list)):
+                    print(f"  ✗ Enter a number between 1 and {len(folder_list)}");  continue
+
+                selected_folder = folder_list[int(raw) - 1][0]
+                scans_in_folder = list_scans_in_folder(base_url, hdrs, selected_folder)
+                if not scans_in_folder:
+                    print(f"  ✗ No scans found in '{selected_folder}'.");  continue
+                candidates = [(sid, sname, status, selected_folder) for sid, sname, status in scans_in_folder]
+                step = STEP_SCANS
+                continue
+
+            if step == STEP_SCANS:
+                label = f"📁 {selected_folder}" if selected_folder else "Matching scans"
+                print(f"\n  {label}\n")
+                for i, (sid, sname, status, fname) in enumerate(candidates, 1):
+                    tag = "" if selected_folder else f"  [{fname}]"
+                    print(f"    {i:>3}. {strip_copy_of(sname)}{tag}  [{status}]")
+                print()
+                raw_sel = ask("  Scan number(s) to schedule — comma/range, or 'all'",
+                              default="all", allow_back=True)
+                if raw_sel == BACK:
+                    selected_folder = None
+                    step = STEP_SOURCE;  continue
+                indices = parse_number_selection(raw_sel, len(candidates))
+                if not indices:
+                    print("  ✗ No valid scan numbers selected.");  continue
+                chosen = [candidates[i - 1] for i in indices]
+                step = STEP_RRULE
+                continue
+
+            if step == STEP_RRULE:
+                result = build_rrule_interactive()
+                if result == BACK:
+                    step = STEP_SCANS;  continue
+                rrule, freq_desc = result
+                step = STEP_STARTTIME
+                continue
+
+            if step == STEP_STARTTIME:
+                result = build_starttime_interactive()
+                if result == BACK:
+                    step = STEP_RRULE;  continue
+                starttime, time_desc = result
+                step = STEP_TZ
+                continue
+
+            if step == STEP_TZ:
+                tz = ask("  Timezone (IANA name)", default="Asia/Kolkata", allow_back=True)
+                if tz == BACK:
+                    step = STEP_STARTTIME;  continue
+                step = STEP_CONFIRM
+                continue
+
+            if step == STEP_CONFIRM:
+                print()
+                divider("─")
+                print("  Schedule summary")
+                divider("─")
+                print(f"  Frequency : {freq_desc}")
+                print(f"  Starts    : {time_desc}  ({tz})")
+                print(f"  RRULE     : {rrule}")
+                print(f"  Scans     : {len(chosen)} scan(s)"
+                      + (f" in '{selected_folder}'" if selected_folder else ""))
+                for sid, sname, status, fname in chosen:
+                    tag = "" if selected_folder else f"  [{fname}]"
+                    print(f"    • {strip_copy_of(sname)}{tag}")
+                divider("─")
+
+                confirm = ask("\n  Apply this schedule? (y/n)", default="y", allow_back=True)
+                if confirm == BACK:
+                    step = STEP_TZ;  continue
+                if confirm.lower() not in ("y", "yes"):
+                    print("  Cancelled.");  return
+
+                print()
+                bar = make_bar(len(chosen), "  Scheduling", position=0, colour="magenta", unit="scan")
+                scheduled, failed = 0, 0
+                for sid, sname, status, fname in chosen:
+                    try:
+                        set_scan_schedule(base_url, hdrs, sid, rrule, starttime, tz)
+                        bar.write(f"    ✓ {strip_copy_of(sname)}")
+                        scheduled += 1
+                    except Exception as e:
+                        bar.write(f"    ✗ {strip_copy_of(sname)}  —  {e}")
+                        failed += 1
+                    bar.update(1)
+                bar.close()
+
+                print()
+                divider("─")
+                print(f"  Scheduled: {scheduled}   Failed: {failed}")
+                print(f"  These schedules now live in Nessus — they run automatically,")
+                print(f"  even if this script isn't running.")
+                divider("─")
+                return
+
+        except Exception as e:
+            print(f"  ✗ Error: {e}")
+            return
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MAIN
+# ══════════════════════════════════════════════════════════════════════════════
+def print_banner():
+    divider()
+    print("  Nessus Pipeline — Export · Consolidate · Clean")
+    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    if not HAS_TQDM:
+        print()
+        print("  ⚠  tqdm not installed — no progress bars")
+        print("     Run:  pip3 install tqdm")
+    divider()
+
+
+def collect_nessus_creds(cfg):
+    print()
+    server = ask("  Nessus host (IP or hostname)", default=cfg.get("server", "localhost"))
+    port   = ask("  Port", default=cfg.get("port", "8834"))
+    user   = ask("  Username", default=cfg.get("user", ""))
+    passwd = ask("  Password", secret=True)
+    cfg.update({"server": server, "port": port, "user": user, "passwd": passwd,
+                "base_url": f"https://{server}:{port}"})
+
+
+def print_done(cfg, con_root, xls_dir=None, pdf_dir=None):
+    print()
+    divider()
+    print("  ✅  All done!")
+    print(f"  Per-scan reports : {cfg['output_dir']}")
+    print(f"  Consolidated     : {con_root}")
+    if xls_dir: print(f"  xlsx (flat)      : {xls_dir}")
+    if pdf_dir: print(f"  pdf  (flat)      : {pdf_dir}")
+    divider()
+    print()
+
+
+cfg_ref = {}   # module-level ref so signal handler can logout on Ctrl+C
+
+
+def main():
+    global cfg_ref
+    cfg = {
+        "server": "localhost", "port": "8834",
+        "user": "", "passwd": "",
+        "base_url": "https://localhost:8834",
+        "output_dir": os.path.abspath("./nessus_reports"),
+        "format": "both", "pdf_chapters": "vuln_by_host", "skip_empty": False,
+    }
+
+    cfg_ref = cfg
+    print_banner()
+
+    while True:
+        print()
+        divider("─")
+        print("  Main Menu")
+        divider("─")
+        print("  1. Full Pipeline     — Export → Consolidate → Sort/Clean/Dedup")
+        print("  2. Phase 1 only      — Export scans from Nessus")
+        print("  3. Phase 2 only      — Consolidate existing per-scan reports")
+        print("  4. Phase 3 only      — Sort flat + Clean + Deduplicate xlsx")
+        print("  5. Phase 2 + 3       — Consolidate then Sort/Clean/Dedup")
+        print("  6. Single Folder     — Pick one scan folder, run full pipeline on it")
+        print("  7. Scan Launcher     — Pick a folder + scans, launch them now")
+        print("  8. Scan Scheduler    — Pick a folder + scans, set a recurring schedule")
+        print("  9. Settings          — Format, PDF chapters, output dir …")
+        print(" 10. Exit")
+        divider("─")
+        choice = ask("  Option", default="1")
+
+        if choice == "10":
+            if cfg.get("_token"):
+                nessus_logout(cfg.get("base_url", ""), cfg["_token"])
+            print("\n  Goodbye!\n");  sys.exit(0)
+
+        elif choice == "9":
+            settings_menu(cfg)
+
+        elif choice == "8":
+            scan_scheduler_menu(cfg)
+
+        elif choice == "7":
+            scan_launcher_menu(cfg)
+
+        elif choice == "6":
+            # ── Single Folder pipeline ───────────────────────────────────────
+            print()
+            divider("─")
+            print("  Fetching scan folders from Nessus...")
+            divider("─")
+            try:
+                hdrs, token = nessus_ensure_login(cfg)
+            except Exception as e:
+                print(f"  ✗ {e}");  continue
+
+            base_url = cfg["base_url"]
+            STEP_FOLDER, STEP_SCANS = range(2)
+            step = STEP_FOLDER
+            selected_folder, scans_in_folder, chosen_ids = None, [], None
+
+            while True:
+                if step == STEP_FOLDER:
+                    folder_list = list_folders_with_counts(base_url, hdrs)
+                    if not folder_list:
+                        print("  ✗ No folders found.");  selected_folder = None;  break
+
+                    print()
+                    for i, (fname, count) in enumerate(folder_list, 1):
+                        print(f"    {i:>3}. {fname}  ({count} scan{'s' if count != 1 else ''})")
+                    print()
+
+                    raw = ask("  Enter folder number", default="1", allow_back=True)
+                    if raw == BACK:
+                        selected_folder = None;  break
+                    if not raw.isdigit() or not (1 <= int(raw) <= len(folder_list)):
+                        print(f"  ✗ Enter a number between 1 and {len(folder_list)}");  continue
+
+                    selected_folder = folder_list[int(raw) - 1][0]
+                    scans_in_folder = list_scans_in_folder(base_url, hdrs, selected_folder)
+                    if not scans_in_folder:
+                        print(f"  ✗ No scans found in '{selected_folder}'.");  continue
+                    step = STEP_SCANS
+                    continue
+
+                if step == STEP_SCANS:
+                    print(f"\n  📁 {selected_folder}\n")
+                    for i, (sid, sname, status) in enumerate(scans_in_folder, 1):
+                        print(f"    {i:>3}. {strip_copy_of(sname)}  [{status}]")
+                    print()
+                    raw_sel = ask("  Scan number(s) to run — comma/range, or 'all'",
+                                  default="all", allow_back=True)
+                    if raw_sel == BACK:
+                        step = STEP_FOLDER;  continue
+                    indices = parse_number_selection(raw_sel, len(scans_in_folder))
+                    if not indices:
+                        print("  ✗ No valid scan numbers selected.");  continue
+                    chosen = [scans_in_folder[i - 1] for i in indices]
+                    chosen_ids = {sid for sid, sname, status in chosen}
+                    print(f"\n  ✓ Selected {len(chosen)} scan(s) in: {selected_folder}\n")
+                    break
+
+            if not selected_folder or not chosen_ids:
+                continue
+
+            root_dir = cfg["output_dir"]
+            con_root = os.path.join(root_dir, "consolidated_reports")
+            os.makedirs(root_dir, exist_ok=True)
+            os.makedirs(con_root, exist_ok=True)
+            do_xlsx = cfg["format"] in ("xlsx", "both")
+            do_pdf  = cfg["format"] in ("pdf",  "both")
+
+            divider("─")
+            print("  PHASE 1 — Exporting selected scans from Nessus")
+            divider("─")
+            folder_data = run_phase1(cfg, folder_filter=selected_folder, scan_ids=chosen_ids)
+
+            if folder_data:
+                divider("─")
+                print("  PHASE 2 — Consolidating")
+                divider("─")
+                portal_data = None
+                if do_xlsx:
+                    pf = ask("  Portal file path (leave blank to skip)", default="")
+                    if pf.strip():
+                        portal_data = parse_portal_file(pf.strip())
+                run_phase2_memory(folder_data, con_root, do_xlsx, do_pdf, portal_data=portal_data)
+
+                xls_dir, pdf_dir = run_phase3(con_root, root_dir, do_xlsx, do_pdf)
+                print_done(cfg, con_root, xls_dir, pdf_dir)
+            else:
+                print("  ✗ No data exported for this folder — skipping consolidation.")
+
+        elif choice in ("1", "2", "3", "4", "5"):
+            root_dir = cfg["output_dir"]
+            con_root = os.path.join(root_dir, "consolidated_reports")
+            os.makedirs(root_dir, exist_ok=True)
+            os.makedirs(con_root, exist_ok=True)
+
+            do_xlsx = cfg["format"] in ("xlsx", "both")
+            do_pdf  = cfg["format"] in ("pdf",  "both")
+
+            folder_data  = {}
+            xls_dir = pdf_dir = None
+
+            # ── Phase 1 ────────────────────────────────────────────────────
+            if choice in ("1", "2"):
+                print()
+                divider("─")
+                print("  PHASE 1 — Exporting scans from Nessus")
+                divider("─")
+                folder_data = run_phase1(cfg)
+
+            # ── Phase 2 ────────────────────────────────────────────────────
+            if choice in ("1", "3", "5"):
+                print()
+                divider("─")
+                print("  PHASE 2 — Consolidating per-folder")
+                divider("─")
+
+                # Ask for optional portal data file once before processing
+                portal_data = None
+                if do_xlsx:
+                    print()
+                    print("  Portal data file (optional):")
+                    print("  Paste the Versa portal content into a .txt file, then provide the path.")
+                    print("  This populates Director/OSSPack versions and pre-fills the vuln table.")
+                    pf = ask("  Portal file path (leave blank to skip)", default="")
+                    if pf.strip():
+                        portal_data = parse_portal_file(pf.strip())
+                        if portal_data["director_version"] or portal_data["vuln_names"]:
+                            print(f"  ✓ Loaded: Director={portal_data['director_version'] or 'n/a'}"
+                                  f"  OSSPack={portal_data['osspack_version'] or 'n/a'}"
+                                  f"  Vulns={len(portal_data['vuln_names'])}")
+                        else:
+                            print("  ⚠  File loaded but no recognisable data found — continuing without it")
+                    print()
+
+                if choice in ("1", "5"):
+                    if folder_data:
+                        run_phase2_memory(folder_data, con_root, do_xlsx, do_pdf, portal_data=portal_data)
+                    else:
+                        src = ask("  Path to per-scan reports directory", default=root_dir)
+                        run_phase2_disk(os.path.abspath(src), con_root, do_xlsx, do_pdf, portal_data=portal_data)
+
+                if choice == "3":
+                    src = ask("  Path to per-scan reports directory", default=root_dir)
+                    run_phase2_disk(os.path.abspath(src), con_root, do_xlsx, do_pdf, portal_data=portal_data)
+
+            # ── Phase 3 ────────────────────────────────────────────────────
+            if choice in ("1", "5", "4"):
+                if choice == "4":
+                    src = ask("  Path to consolidated_reports folder",
+                              default=os.path.join(root_dir, "consolidated_reports"))
+                    con_root = os.path.abspath(src)
+                    if not os.path.isdir(con_root):
+                        print(f"  ✗ Not found: {con_root}");  continue
+
+                xls_dir, pdf_dir = run_phase3(con_root, root_dir, do_xlsx, do_pdf)
+
+            print_done(cfg, con_root, xls_dir, pdf_dir)
+
+        else:
+            print("  ✗ Invalid option — enter 1 to 10")
+
+
+if __name__ == "__main__":
+    # ── Kill switch ─────────────────────────────────────────────────────────────
+    # A single Ctrl+C may only interrupt a blocking call (e.g. a requests.get
+    # stuck waiting on Nessus), not the whole script, depending on where the
+    # signal lands. Pressing Ctrl+C a second time forces an immediate hard
+    # exit via os._exit(), which terminates the process unconditionally —
+    # no cleanup, no exception propagation, no chance of hanging again.
+    _interrupt_count = {"n": 0}
+
+    def _sigint_handler(signum, frame):
+        _interrupt_count["n"] += 1
+        if _interrupt_count["n"] >= 2:
+            print("\n\n  ⚠  Force-killing now.\n")
+            os._exit(1)
+        print("\n\n  Interrupted — press Ctrl+C again within a few seconds to force-quit.\n")
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _sigint_handler)
+
+    try:
+        main()
+    except KeyboardInterrupt:
+        if cfg_ref.get("_token"):
+            nessus_logout(cfg_ref.get("base_url", ""), cfg_ref["_token"])
+        print("\n\n  Interrupted. Exiting.\n")
+        sys.exit(0)
