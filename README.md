@@ -5,9 +5,11 @@ Nessus Pipeline — All-in-One
 ==============================
 Phase 1  Export      : Login to Nessus, download every completed scan as
                        xlsx and/or pdf, mirroring the folder structure.
+                       
 Phase 2  Consolidate : Merge all per-scan xlsx/pdf files per folder into
                        one consolidated xlsx (Summary + Findings) and one
                        merged pdf per folder.
+                       
 Phase 3  Sort/Clean  : Copy all consolidated xlsx → flat xls/ folder,
                        pdf → flat pdf/ folder (no subfolders).
                        Then for every xlsx: remove None-risk rows,
