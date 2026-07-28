@@ -27,22 +27,26 @@ Export Pipeline submenu
                          
   Phase 2  Consolidate : Merge all per-scan xlsx/pdf files per folder into
                          one consolidated xlsx (Summary + Breakdown +
-                         Findings) and one merged pdf per folder. Optionally
-                         cross-references a portal export file:
+                         Findings) and one merged pdf per folder.
+                         Optionally cross-references a portal export file:
                          
-                           • .xlsx (Versa Maestro export) — matches devices
+                         
+  ->                          .xlsx (Versa Maestro export) — matches devices
                              by IP across every sheet in the file (any
                              number of sheets) and injects OssPack Version /
                              SPack Version / SPack Release Date next to each
-                             matched Host in the Findings sheet.
+                             matched Host in the Findings sheet. 
                              
-                           • .txt (pasted Versa portal summary) — populates
+                             
+  ->                          .txt (pasted Versa portal summary) — populates
                              Director/OSSPack versions and a vuln-name table.
+                             
                              
   Phase 3  Sort/Clean  : Copy all consolidated xlsx → flat xls/ folder,
                          pdf → flat pdf/ folder (no subfolders). Then for
                          every xlsx: deduplicate findings and write a
                          severity count table into Summary.
+                         
 Internal->
   Maestro Lookup       : Re-runs the Phase 2 IP-matching pass against VA
                          report xlsx files that already exist on disk — no
@@ -65,22 +69,3 @@ Other features
                           Copier, Single Folder) accept 'b'/'back' at every
                           prompt instead of forcing a restart.
                           
- 
-Output layout:
-
-  nessus_report_<YYYYMMDD>_<HHMMSS>/    ← default output dir (timestamped per run)
-  ├── logs/
-  │   └── session_<timestamp>.log
-  ├── <Folder A>/                       ← per-scan files (phase 1)
-  │   ├── ScanA_20250511.xlsx
-  │   └── ScanA_20250511.pdf
-  ├── consolidated_reports/             ← phase 2 output
-  │   ├── <Folder A>/
-  │   │   ├── Folder A_consolidated.xlsx
-  │   │   └── Folder A_consolidated.pdf
-  ├── xls/                              ← phase 3: flat, all xlsx here
-  │   ├── Folder A_consolidated.xlsx
-  │   └── Folder B_consolidated.xlsx
-  └── pdf/                              ← phase 3: flat, all pdf here
-      ├── Folder A_consolidated.pdf
-      └── Folder B_consolidated.pdf
