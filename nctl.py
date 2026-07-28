@@ -1,33 +1,79 @@
 #!/usr/bin/env python3
 """
-Nessus Pipeline — All-in-One
+NCTL — Nessus Control Toolkit
 ==============================
-Phase 1  Export      : Login to Nessus, download every completed scan as
-                       xlsx and/or pdf, mirroring the folder structure.
-Phase 2  Consolidate : Merge all per-scan xlsx/pdf files per folder into
-                       one consolidated xlsx (Summary + Findings) and one
-                       merged pdf per folder.
-Phase 3  Sort/Clean  : Copy all consolidated xlsx → flat xls/ folder,
-                       pdf → flat pdf/ folder (no subfolders).
-                       Then for every xlsx: remove None-risk rows,
-                       remove duplicate findings, and write a severity
-                       count table + post-processing stats into Summary.
+An interactive, menu-driven toolkit for working with a Nessus Professional
+/ Manager instance: exporting and consolidating scan results, launching,
+scheduling, and copying scans, and cross-referencing results against a
+Versa Maestro portal export. No CLI flags — everything is driven from the
+in-terminal menu. Login happens once at startup, before the main menu ever
+appears, and stays alive for the whole session (no re-prompting between
+menu options, no logout until you actually choose Exit).
 
-Interactive menu — no CLI flags required.
+Main Menu
+---------
+  1. Export Pipeline   — submenu covering the phases below
+  2. Single Folder     — pick one scan folder, then pick specific scans in
+                         it, and run the export pipeline on just those
+  3. Scan Launcher     — find scans (browse/list-all/search), launch now
+  4. Scan Scheduler    — find scans, set a native recurring Nessus schedule
+  5. Scan Copier       — find scans, copy them (+ only the latest run's
+                         results, not the full history) into another folder
+  6. Settings          — export format, PDF chapters, output dir, etc.
+  7. Exit              — logs out of Nessus and quits
+
+Export Pipeline submenu
+------------------------
+  Phase 1  Export      : Download every completed scan as xlsx and/or pdf,
+                         mirroring the folder structure.
+  Phase 2  Consolidate : Merge all per-scan xlsx/pdf files per folder into
+                         one consolidated xlsx (Summary + Breakdown +
+                         Findings) and one merged pdf per folder. Optionally
+                         cross-references a portal export file:
+                           • .xlsx (Versa Maestro export) — matches devices
+                             by IP across every sheet in the file (any
+                             number of sheets) and injects OssPack Version /
+                             SPack Version / SPack Release Date next to each
+                             matched Host in the Findings sheet.
+                           • .txt (pasted Versa portal summary) — populates
+                             Director/OSSPack versions and a vuln-name table.
+  Phase 3  Sort/Clean  : Copy all consolidated xlsx → flat xls/ folder,
+                         pdf → flat pdf/ folder (no subfolders). Then for
+                         every xlsx: deduplicate findings and write a
+                         severity count table into Summary.
+  Maestro Lookup       : Re-runs the Phase 2 IP-matching pass against VA
+                         report xlsx files that already exist on disk — no
+                         export/consolidate needed, just point it at any
+                         folder plus a Maestro portal export.
+
+Other features
+--------------
+  • creds.mfp           — drop a creds.mfp file next to this script
+                          (ip="", port="", username="", password="") to
+                          skip the login prompt entirely; on a failed
+                          auto-login you're offered a retry or manual entry.
+  • Session logging     — every run's full console output (including
+                          progress bars and tracebacks) is mirrored to
+                          <output-dir>/logs/session_<timestamp>.log.
+  • Back navigation     — the multi-step wizards (Scan Launcher/Scheduler/
+                          Copier, Single Folder) accept 'b'/'back' at every
+                          prompt instead of forcing a restart.
 
 Output layout:
-  <output-dir>/
-  ├── <Folder A>/                   ← per-scan files (phase 1)
+  nessus_report_<YYYYMMDD>_<HHMMSS>/    ← default output dir (timestamped per run)
+  ├── logs/
+  │   └── session_<timestamp>.log
+  ├── <Folder A>/                       ← per-scan files (phase 1)
   │   ├── ScanA_20250511.xlsx
   │   └── ScanA_20250511.pdf
-  ├── consolidated_reports/         ← phase 2 output
+  ├── consolidated_reports/             ← phase 2 output
   │   ├── <Folder A>/
   │   │   ├── Folder A_consolidated.xlsx
   │   │   └── Folder A_consolidated.pdf
-  ├── xls/                          ← phase 3: flat, all xlsx here
+  ├── xls/                              ← phase 3: flat, all xlsx here
   │   ├── Folder A_consolidated.xlsx
   │   └── Folder B_consolidated.xlsx
-  └── pdf/                          ← phase 3: flat, all pdf here
+  └── pdf/                              ← phase 3: flat, all pdf here
       ├── Folder A_consolidated.pdf
       └── Folder B_consolidated.pdf
 
@@ -102,6 +148,57 @@ EXCLUDED_COLUMNS = {"Plugin ID", "Protocol", "Synopsis", "See Also"}
 
 # Standard cell alignment for all data cells in Findings sheets (built once, reused)
 _DATA_ALIGN_OBJ = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LOGGING — mirror everything printed (including progress bars/tracebacks) to
+# a file under <output_dir>/logs/, in addition to the console.
+# ══════════════════════════════════════════════════════════════════════════════
+class _Tee:
+    """A write-target that fans writes out to multiple underlying streams —
+    used to duplicate stdout/stderr into a log file without changing any of
+    the print()/tqdm calls elsewhere in the script."""
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            try:
+                s.write(data)
+                s.flush()
+            except Exception:
+                pass
+
+    def flush(self):
+        for s in self.streams:
+            try:
+                s.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return any(getattr(s, "isatty", lambda: False)() for s in self.streams)
+
+
+def setup_session_logging(cfg):
+    """
+    Mirrors all stdout/stderr for this run — every printed line, progress
+    bar, and traceback — into <output_dir>/logs/session_<timestamp>.log,
+    in addition to the normal console output. Returns the log file path.
+    """
+    logs_dir = os.path.join(cfg["output_dir"], "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = os.path.join(logs_dir, f"session_{ts}.log")
+    log_file = open(log_path, "a", encoding="utf-8")
+    log_file.write(f"{'=' * 80}\n")
+    log_file.write(f"NCTL (Nessus Control Toolkit) session started {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+    log_file.write(f"{'=' * 80}\n")
+    log_file.flush()
+
+    sys.stdout = _Tee(sys.stdout, log_file)
+    sys.stderr = _Tee(sys.stderr, log_file)
+    return log_path
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -285,17 +382,9 @@ def count_severities(rows, risk_key="Risk"):
 # ══════════════════════════════════════════════════════════════════════════════
 # NESSUS API
 # ══════════════════════════════════════════════════════════════════════════════
-def _get(url, hdrs):
-    r = requests.get(url, verify=False, headers=hdrs); r.raise_for_status(); return r
-
-def _post(url, hdrs, data=None):
-    r = requests.post(url, verify=False, headers=hdrs, json=data or {}); r.raise_for_status(); return r
-
-def _delete(url, hdrs):
-    requests.delete(url, verify=False, headers=hdrs)
-
-def _put(url, hdrs, data=None):
-    r = requests.put(url, verify=False, headers=hdrs, json=data or {})
+def _raise_detailed(r, url):
+    """Raises with Nessus's actual error-body message (e.g. a specific
+    permission reason) instead of just the generic HTTP reason phrase."""
     if not r.ok:
         try:
             detail = r.json().get("error", "") or r.text
@@ -304,6 +393,24 @@ def _put(url, hdrs, data=None):
         raise requests.exceptions.HTTPError(
             f"{r.status_code} error for {url} — {detail or 'no detail'}", response=r
         )
+
+
+def _get(url, hdrs):
+    r = requests.get(url, verify=False, headers=hdrs)
+    _raise_detailed(r, url)
+    return r
+
+def _post(url, hdrs, data=None):
+    r = requests.post(url, verify=False, headers=hdrs, json=data or {})
+    _raise_detailed(r, url)
+    return r
+
+def _delete(url, hdrs):
+    requests.delete(url, verify=False, headers=hdrs)
+
+def _put(url, hdrs, data=None):
+    r = requests.put(url, verify=False, headers=hdrs, json=data or {})
+    _raise_detailed(r, url)
     return r
 
 
@@ -325,6 +432,40 @@ def get_api_token(base_url):
     except Exception:
         pass
     return ""
+
+
+CREDS_FILENAME = "creds.mfp"
+
+
+def _creds_file_path():
+    """Looks for creds.mfp sitting next to this script (not the CWD)."""
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        script_dir = os.getcwd()
+    return os.path.join(script_dir, CREDS_FILENAME)
+
+
+def parse_creds_file(path):
+    """
+    Parses a simple creds.mfp file:
+        ip=""
+        port=""
+        username=""
+        password=""
+    Returns {"ip":.., "port":.., "username":.., "password":..} (values
+    default to "" if a line is missing). Returns {} if the file can't be
+    read at all.
+    """
+    result = {"ip": "", "port": "", "username": "", "password": ""}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except Exception:
+        return {}
+    for m in re.finditer(r'(?im)^\s*(ip|port|username|password)\s*=\s*"([^"]*)"\s*$', text):
+        result[m.group(1).lower()] = m.group(2)
+    return result
 
 
 def nessus_login(base_url, username, password):
@@ -352,7 +493,12 @@ def nessus_logout(base_url, token):
 def nessus_ensure_login(cfg):
     """
     Return (hdrs, token) for the current session.
-    If not logged in yet (or session expired), prompt for credentials and login.
+    If not logged in yet (or session expired):
+      - If creds.mfp exists next to the script with usable ip/username, log
+        in with it automatically — no prompt. On failure, show the error and
+        offer to retry the file (e.g. after fixing it) or switch to manual
+        entry.
+      - Otherwise, prompt for credentials as before.
     Stores hdrs+token in cfg so subsequent calls reuse the same session.
     """
     # Probe existing session
@@ -363,7 +509,39 @@ def nessus_ensure_login(cfg):
         except Exception:
             pass   # session expired — fall through to re-login
 
-    # Need fresh login
+    creds_path = _creds_file_path()
+
+    while os.path.isfile(creds_path):
+        creds = parse_creds_file(creds_path)
+        if not (creds.get("ip") and creds.get("username")):
+            print(f"  ⚠  {CREDS_FILENAME} found but missing 'ip'/'username' — falling back to manual login.")
+            break
+
+        server = creds["ip"]
+        port   = creds.get("port") or "8834"
+        user   = creds["username"]
+        passwd = creds.get("password", "")
+        cfg.update({"server": server, "port": port, "user": user, "passwd": passwd,
+                    "base_url": f"https://{server}:{port}"})
+        print(f"\n  Found {CREDS_FILENAME} — logging in as '{user}' @ {server}:{port} ...")
+
+        try:
+            hdrs, token = nessus_login(cfg["base_url"], cfg["user"], cfg["passwd"])
+            cfg["_hdrs"]  = hdrs
+            cfg["_token"] = token
+            _SCAN_CACHE.pop(cfg.get("base_url", ""), None)
+            return hdrs, token
+        except Exception as e:
+            print(f"  ✗ Login failed using {CREDS_FILENAME}: {e}")
+            next_step = ask_choice("What would you like to do?",
+                                    [("retry", "Try again with creds.mfp"),
+                                     ("manual", "Enter credentials manually")],
+                                    default="retry")
+            if next_step == "manual":
+                break   # fall through to the manual flow below
+            # else: loop and retry the creds file (e.g. after fixing it)
+
+    # Manual entry (either no creds.mfp, it's unusable, or the user opted out of it)
     collect_nessus_creds(cfg)
     try:
         hdrs, token = nessus_login(cfg["base_url"], cfg["user"], cfg["passwd"])
@@ -398,6 +576,17 @@ def list_folders_with_counts(base_url, hdrs):
     return sorted(counts.items(), key=lambda x: x[0].lower())
 
 
+def list_folders_with_ids(base_url, hdrs):
+    """Returns [(folder_id, folder_name, scan_count), ...] sorted alphabetically — used
+    wherever a destination folder_id is actually needed (e.g. copying a scan)."""
+    folders, scans = fetch_scans(base_url, hdrs)
+    counts = defaultdict(int)
+    for scan in scans:
+        counts[scan.get("folder_id")] += 1
+    result = [(fid, fname, counts.get(fid, 0)) for fid, fname in folders.items()]
+    return sorted(result, key=lambda x: x[1].lower())
+
+
 def list_scans_in_folder(base_url, hdrs, folder_name):
     """Returns [(scan_id, scan_name, status), ...] for scans in the given folder, sorted by name."""
     folders, scans = fetch_scans(base_url, hdrs)
@@ -421,17 +610,145 @@ def list_all_scans(base_url, hdrs):
 
 
 def search_scans(base_url, hdrs, keyword):
-    """Returns [(scan_id, scan_name, status, folder_name), ...] whose name contains keyword (case-insensitive)."""
-    kw = keyword.strip().lower()
-    if not kw:
+    """
+    Returns [(scan_id, scan_name, status, folder_name), ...] whose name
+    contains at least one of the given keywords (case-insensitive, OR logic).
+    Accepts either a single term or multiple comma-separated terms, e.g.
+    "VA" or "VA, PT, prod" — matches are deduplicated and kept name-sorted.
+    """
+    terms = [t.strip().lower() for t in keyword.split(",") if t.strip()]
+    if not terms:
         return []
-    return [s for s in list_all_scans(base_url, hdrs) if kw in s[1].lower()]
+    return [s for s in list_all_scans(base_url, hdrs) if any(t in s[1].lower() for t in terms)]
+
+
+def export_scan_nessus_file(base_url, hdrs, scan_id, scan_name, history_id=None):
+    """
+    Export a scan (or one specific history entry of it) as a raw .nessus
+    XML file — this is the only export format that carries actual scan
+    RESULTS, not just findings tables. Pass history_id to grab exactly one
+    run instead of whatever Nessus considers "current".
+    """
+    payload = {"format": "nessus"}
+    if history_id is not None:
+        payload["history_id"] = history_id
+    r = _post(f"{base_url}/scans/{scan_id}/export", hdrs, payload)
+    file_id, token_val = r.json()["file"], r.json().get("token", "")
+    if not wait_until_ready(
+        f"    ⏳ .nessus  [{scan_name[:28]}]",
+        lambda: _get(f"{base_url}/scans/{scan_id}/export/{file_id}/status", hdrs).json().get("status") == "ready",
+        2, 120
+    ): raise TimeoutError(f".nessus export timed out (scan {scan_id})")
+    return _download_export(base_url, hdrs, scan_id, file_id, token_val).content
+
+
+def get_latest_history_id(base_url, hdrs, scan_id):
+    """
+    Returns (history_id, human_readable_date) for a scan's most recent
+    completed/imported run, or (None, None) if the scan has no history yet
+    (e.g. it's never been launched).
+    """
+    data    = _get(f"{base_url}/scans/{scan_id}", hdrs).json()
+    history = data.get("history") or []
+    if not history:
+        return None, None
+    latest = max(history, key=lambda h: h.get("last_modification_date", 0) or 0)
+    ts     = latest.get("last_modification_date")
+    desc   = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else "unknown date"
+    return latest.get("history_id"), desc
+
+
+def upload_file_to_nessus(base_url, hdrs, file_bytes, filename):
+    """Uploads raw bytes to Nessus's staging area (POST /file/upload) and
+    returns the server-side filename to reference in a subsequent import."""
+    upload_hdrs = {k: v for k, v in hdrs.items() if k.lower() != "content-type"}
+    files = {"Filedata": (filename, file_bytes, "text/xml")}
+    r = requests.post(f"{base_url}/file/upload", verify=False, headers=upload_hdrs, files=files)
+    r.raise_for_status()
+    return r.json().get("fileuploaded")
+
+
+def import_scan_file(base_url, hdrs, uploaded_filename, folder_id=None):
+    """Imports a previously-uploaded .nessus file as a brand-new scan (with
+    whatever single run's results were embedded in that file)."""
+    payload = {"file": uploaded_filename, "password": ""}
+    if folder_id is not None:
+        payload["folder_id"] = folder_id
+    r = _post(f"{base_url}/scans/import", hdrs, payload)
+    return r.json()
+
+
+def rename_scan(base_url, hdrs, scan_id, new_name):
+    r = _put(f"{base_url}/scans/{scan_id}", hdrs, {"settings": {"name": new_name}})
+    return r.json() if r.content else {}
+
+
+def _extract_scan_info(resp_json):
+    """Nessus sometimes nests the scan object under a 'scan' key and
+    sometimes returns it at the top level, depending on the endpoint."""
+    if isinstance(resp_json, dict) and isinstance(resp_json.get("scan"), dict):
+        return resp_json["scan"]
+    return resp_json if isinstance(resp_json, dict) else {}
+
+
+def copy_scan_with_latest_history(base_url, hdrs, scan_id, scan_name, folder_id=None):
+    """
+    Copies a scan AND its most recent run's results — nothing more.
+    Nessus's native /scans/{id}/copy only duplicates the configuration with
+    zero results, so instead this:
+      1. Finds the scan's most recent history entry.
+      2. Exports just that one run as a .nessus file (not the full history —
+         keeps this fast and small).
+      3. Uploads it back to Nessus and imports it as a brand-new scan.
+      4. Renames the import to match Nessus's usual "Copy of ..." convention.
+    The original scan and every bit of its history are left untouched.
+    Falls back to a plain config-only copy if the scan has never been run.
+    Returns (new_scan_dict, history_date_or_None).
+    """
+    history_id, history_desc = get_latest_history_id(base_url, hdrs, scan_id)
+
+    if history_id is None:
+        new_scan = _extract_scan_info(copy_scan(base_url, hdrs, scan_id, folder_id=folder_id))
+        return new_scan, None
+
+    nessus_bytes = export_scan_nessus_file(base_url, hdrs, scan_id, scan_name, history_id=history_id)
+    uploaded     = upload_file_to_nessus(base_url, hdrs, nessus_bytes, f"{safe_name(scan_name)}.nessus")
+    imported     = _extract_scan_info(import_scan_file(base_url, hdrs, uploaded, folder_id=folder_id))
+
+    new_id   = imported.get("id") or imported.get("scan_id")
+    new_name = f"Copy of {strip_copy_of(scan_name)}"
+    if new_id:
+        try:
+            rename_scan(base_url, hdrs, new_id, new_name)
+            imported["name"] = new_name
+        except Exception:
+            pass   # cosmetic only — the copy itself already succeeded
+
+    return imported, history_desc
 
 
 def launch_scan(base_url, hdrs, scan_id):
     """Trigger an immediate scan run. Returns the scan_uuid of the launched run."""
     r = _post(f"{base_url}/scans/{scan_id}/launch", hdrs, {})
     return r.json().get("scan_uuid", "")
+
+
+def copy_scan(base_url, hdrs, scan_id, folder_id=None):
+    """
+    Copy a scan via Nessus's native POST /scans/{id}/copy. This creates a
+    brand-new scan (new scan_id) — the original is left completely untouched.
+    Pass folder_id to land the copy directly in a specific folder; omit it
+    to copy into the same folder as the source scan.
+    NOTE: this endpoint copies configuration ONLY — no results/history come
+    along. Use copy_scan_with_latest_history() if you want the latest run's
+    results carried over too.
+    Returns the new scan's JSON object.
+    """
+    payload = {}
+    if folder_id is not None:
+        payload["folder_id"] = folder_id
+    r = _post(f"{base_url}/scans/{scan_id}/copy", hdrs, payload)
+    return r.json()
 
 
 def set_scan_schedule(base_url, hdrs, scan_id, rrule, starttime, timezone="Asia/Kolkata"):
@@ -998,6 +1315,208 @@ def parse_portal_file(path):
                 result["osspack_version"] = val
 
     return result
+
+
+PORTAL_IP_COLUMNS      = ["Management IP (Private)", "Management IP (Public)", "Control IP (Private)"]
+PORTAL_VERSION_COLUMNS = ["OssPack Version", "SPack Version", "SPack Release Date"]
+
+
+def parse_portal_ip_xlsx(path):
+    """
+    Reads a Versa Maestro portal export (.xlsx) — one sheet per device
+    category (Directors, Controllers, Gateways, ...), each with (at least)
+    these columns somewhere in its header row:
+        Management IP (Private), Management IP (Public), Control IP (Private)
+        OssPack Version, SPack Version, SPack Release Date
+    Any sheet named "Summary" is skipped (it's just category totals).
+
+    Returns { ip_string: {"osspack_version": .., "spack_version": ..,
+                           "spack_release_date": ..} }
+    An IP that shows up in more than one of the three IP columns for a
+    device maps to the same version info.
+    """
+    ip_map = {}
+    if not path or not os.path.isfile(path):
+        return ip_map
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True)
+    except Exception as e:
+        print(f"  ⚠  Could not read portal xlsx: {e}")
+        return ip_map
+
+    used_sheets, skipped_sheets = [], []
+    for sheet_name in wb.sheetnames:
+        if sheet_name.strip().lower() == "summary":
+            continue
+        ws   = wb[sheet_name]
+        rows = ws.iter_rows(values_only=True)
+        try:
+            header = next(rows)
+        except StopIteration:
+            skipped_sheets.append(sheet_name);  continue
+        header_idx = {str(h).strip().lower(): i for i, h in enumerate(header) if h}
+
+        ip_cols = [header_idx[c.lower()] for c in PORTAL_IP_COLUMNS if c.lower() in header_idx]
+        if not ip_cols:
+            skipped_sheets.append(sheet_name);  continue   # sheet doesn't carry IP columns
+        used_sheets.append(sheet_name)
+
+        ver_idx = {c: header_idx.get(c.lower()) for c in PORTAL_VERSION_COLUMNS}
+
+        for row in rows:
+            info = {
+                "osspack_version":    str(row[ver_idx["OssPack Version"]] or "").strip()
+                                      if ver_idx.get("OssPack Version") is not None else "",
+                "spack_version":      str(row[ver_idx["SPack Version"]] or "").strip()
+                                      if ver_idx.get("SPack Version") is not None else "",
+                "spack_release_date": str(row[ver_idx["SPack Release Date"]] or "").strip()
+                                      if ver_idx.get("SPack Release Date") is not None else "",
+            }
+            if not any(info.values()):
+                continue
+            for ci in ip_cols:
+                ip_val = str(row[ci] or "").strip()
+                if ip_val:
+                    ip_map[ip_val] = info
+    wb.close()
+
+    print(f"  ✓ Portal xlsx: scanned {len(used_sheets)} sheet(s) with IP data — {', '.join(used_sheets) or 'none'}")
+    if skipped_sheets:
+        print(f"    (skipped {len(skipped_sheets)}: {', '.join(skipped_sheets)} — no IP columns found)")
+    return ip_map
+
+
+def apply_ip_match_to_consolidated(xlsx_path, ip_map):
+    """
+    Opens one consolidated xlsx, finds the Findings sheet's Host column, and
+    for every row whose Host IP is found in ip_map, writes OssPack Version /
+    SPack Version / SPack Release Date into three columns inserted right
+    after Host (columns are reused, not duplicated, on repeat runs).
+    Returns (matched_rows, total_rows_with_a_host).
+    """
+    try:
+        wb = load_workbook(xlsx_path)
+    except Exception as e:
+        print(f"    ✗ {os.path.basename(xlsx_path)} — cannot open: {e}")
+        return 0, 0, []
+
+    ws = next((wb[n] for n in wb.sheetnames if n.lower() == "findings"), None)
+    if ws is None or ws.max_row < 2:
+        wb.close();  return 0, 0, []
+
+    header   = [c.value for c in ws[1]]
+    host_col = next((i + 1 for i, h in enumerate(header)
+                     if str(h or "").strip().lower() in ("host", "ip address")), None)
+    if not host_col:
+        wb.close();  return 0, 0, []
+
+    new_headers = ["OssPack Version", "SPack Version", "SPack Release Date"]
+    existing    = {str(h or "").strip(): i + 1 for i, h in enumerate(header)}
+
+    if all(h in existing for h in new_headers) and existing[new_headers[0]] == host_col + 1:
+        # Columns already present from a previous run — reuse them in place
+        osspack_col, spack_col, date_col = (existing[h] for h in new_headers)
+    else:
+        ws.insert_cols(host_col + 1, amount=3)
+        osspack_col, spack_col, date_col = host_col + 1, host_col + 2, host_col + 3
+        for off, label in enumerate(new_headers):
+            cell = ws.cell(row=1, column=host_col + 1 + off, value=label)
+            cell.fill      = HEADER_FILL
+            cell.font      = HEADER_FONT
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border    = THIN_BORDER
+
+    matched, total = 0, 0
+    unmatched_sample = []
+    for r in range(2, ws.max_row + 1):
+        host_val = str(ws.cell(row=r, column=host_col).value or "").strip()
+        if not host_val:
+            continue
+        total += 1
+        info = ip_map.get(host_val)
+        for col, key in ((osspack_col, "osspack_version"),
+                          (spack_col,   "spack_version"),
+                          (date_col,    "spack_release_date")):
+            cell           = ws.cell(row=r, column=col, value=(info.get(key, "") if info else ""))
+            cell.font      = NORMAL_FONT
+            cell.border    = THIN_BORDER
+            cell.alignment = _DATA_ALIGN_OBJ
+        if info:
+            matched += 1
+        elif len(unmatched_sample) < 5 and host_val not in unmatched_sample:
+            unmatched_sample.append(host_val)
+
+    autofit(ws)
+    wb.save(xlsx_path)
+    wb.close()
+    return matched, total, unmatched_sample
+
+
+def run_ip_matching_pass(con_root, ip_map):
+    """Walks every consolidated xlsx under con_root and injects OssPack/SPack
+    info next to the Host IP wherever it matches the portal export."""
+    if not ip_map:
+        print("  ⚠  Portal xlsx had no usable IP/version data — skipping IP match.")
+        return
+
+    xlsx_files = []
+    for root, _, files in os.walk(con_root):
+        for f in files:
+            if f.lower().endswith(".xlsx"):
+                xlsx_files.append(os.path.join(root, f))
+
+    if not xlsx_files:
+        print("  ⚠  No consolidated xlsx files found to match against portal data.")
+        return
+
+    print()
+    divider("─")
+    print("  Matching portal IPs into consolidated reports")
+    divider("─")
+    bar = make_bar(len(xlsx_files), "  IP matching", position=0, colour="yellow", unit="file")
+    total_matched, total_rows = 0, 0
+    unmatched_samples = []
+    for path in xlsx_files:
+        fname = os.path.basename(path)
+        bar.set_postfix_str(fname[:35])
+        matched, total, sample = apply_ip_match_to_consolidated(path, ip_map)
+        total_matched += matched;  total_rows += total
+        for h in sample:
+            if h not in unmatched_samples:
+                unmatched_samples.append(h)
+        pct = f"{(matched / total * 100):.0f}%" if total else "n/a"
+        bar.write(f"    ✓ {fname}  |  {matched}/{total} hosts matched ({pct})")
+        bar.update(1)
+    bar.set_postfix_str("done");  bar.close()
+
+    if total_rows and total_matched == 0:
+        print()
+        print("  ⚠  Zero hosts matched — here's a quick comparison to help diagnose why:")
+        print(f"     Host values from your report : {', '.join(unmatched_samples[:5]) or '(none)'}")
+        print(f"     IPs found in the portal file  : {', '.join(list(ip_map.keys())[:5])}")
+        print("     If these look like different networks/subnets, the scan and portal")
+        print("     export just don't cover the same devices. If they look like the same")
+        print("     range but still don't line up, check for typos, CIDR suffixes, or")
+        print("     whether the Host field uses a different IP than the portal's")
+        print("     Management/Control columns (e.g. a Data IP).")
+    print(f"\n  Total: {total_matched}/{total_rows} rows matched across {len(xlsx_files)} file(s)\n")
+
+
+def load_portal_file(path):
+    """
+    Loads whatever portal export the user points us at.
+      - .xlsx / .xlsm → Maestro portal export (IP + OssPack/SPack columns).
+                         Used later for the IP-matching pass.
+      - anything else → the older pasted-text summary (Director/OSSPack
+                         version + unique vuln names) used in the Summary sheet.
+    Returns (portal_data, portal_ip_map) — exactly one of the two is populated.
+    """
+    if not path or not os.path.isfile(path):
+        return {}, {}
+    if path.lower().endswith((".xlsx", ".xlsm")):
+        return {}, parse_portal_ip_xlsx(path)
+    return parse_portal_file(path), {}
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # PHASE 1 — EXPORT FROM NESSUS
@@ -1578,6 +2097,127 @@ def scan_launcher_menu(cfg):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# SCAN COPIER
+# ══════════════════════════════════════════════════════════════════════════════
+def scan_copier_menu(cfg):
+    """
+    Search scans by keyword → pick one or more → pick a destination folder →
+    copy them there, bringing along ONLY the latest run's results (not the
+    full history — keeps this fast and light). Originals are never touched.
+    Type 'b'/'back' at any prompt to step back instead of quitting.
+    """
+    print()
+    divider("─")
+    print("  Scan Copier")
+    divider("─")
+
+    try:
+        hdrs, token = nessus_ensure_login(cfg)
+    except Exception as e:
+        print(f"  ✗ {e}");  return
+
+    base_url = cfg["base_url"]
+    STEP_SEARCH, STEP_SCANS, STEP_FOLDER, STEP_CONFIRM = range(4)
+    step = STEP_SEARCH
+
+    candidates = []   # [(scan_id, scan_name, status, folder_name), ...]
+    chosen     = []
+    dest_id = dest_name = None
+
+    while True:
+        try:
+            if step == STEP_SEARCH:
+                print()
+                kw = ask("  Search keyword(s) — comma-separated for multiple, blank = list all",
+                         default="", allow_back=True)
+                if kw == BACK:
+                    return
+                candidates = search_scans(base_url, hdrs, kw) if kw.strip() else list_all_scans(base_url, hdrs)
+                if not candidates:
+                    suffix = f" matching '{kw}'" if kw.strip() else ""
+                    print(f"  ✗ No scans found{suffix}.");  continue
+                step = STEP_SCANS
+                continue
+
+            if step == STEP_SCANS:
+                print(f"\n  Matching scans ({len(candidates)})\n")
+                for i, (sid, sname, status, fname) in enumerate(candidates, 1):
+                    print(f"    {i:>3}. {strip_copy_of(sname)}  [{fname}]  [{status}]")
+                print()
+                raw_sel = ask("  Scan number(s) to copy — comma/range, or 'all'",
+                              default="all", allow_back=True)
+                if raw_sel == BACK:
+                    step = STEP_SEARCH;  continue
+                indices = parse_number_selection(raw_sel, len(candidates))
+                if not indices:
+                    print("  ✗ No valid scan numbers selected.");  continue
+                chosen = [candidates[i - 1] for i in indices]
+                step = STEP_FOLDER
+                continue
+
+            if step == STEP_FOLDER:
+                folder_list = list_folders_with_ids(base_url, hdrs)
+                if not folder_list:
+                    print("  ✗ No folders found.");  step = STEP_SCANS;  continue
+                print()
+                print("  Copy the selected scan(s) into which folder?\n")
+                for i, (fid, fname, count) in enumerate(folder_list, 1):
+                    print(f"    {i:>3}. {fname}  ({count} scan{'s' if count != 1 else ''})")
+                print()
+                raw = ask("  Enter destination folder number", default="1", allow_back=True)
+                if raw == BACK:
+                    step = STEP_SCANS;  continue
+                if not raw.isdigit() or not (1 <= int(raw) <= len(folder_list)):
+                    print(f"  ✗ Enter a number between 1 and {len(folder_list)}");  continue
+                dest_id, dest_name, _ = folder_list[int(raw) - 1]
+                step = STEP_CONFIRM
+                continue
+
+            if step == STEP_CONFIRM:
+                print(f"\n  About to COPY {len(chosen)} scan(s) into '{dest_name}':")
+                print("  (originals are left untouched — this only creates copies)\n")
+                for sid, sname, status, fname in chosen:
+                    same = "  (same folder — copy will land alongside original)" if fname == dest_name else ""
+                    print(f"    • {strip_copy_of(sname)}  [{fname}]{same}")
+                confirm = ask("\n  Proceed? (y/n)", default="y", allow_back=True)
+                if confirm == BACK:
+                    step = STEP_FOLDER;  continue
+                if confirm.lower() not in ("y", "yes"):
+                    print("  Cancelled.");  return
+
+                print()
+                bar = make_bar(len(chosen), "  Copying", position=0, colour="cyan", unit="scan")
+                copied, failed = 0, 0
+                for sid, sname, status, fname in chosen:
+                    try:
+                        new_scan, history_desc = copy_scan_with_latest_history(
+                            base_url, hdrs, sid, sname, folder_id=dest_id)
+                        new_name = new_scan.get("name") or f"Copy of {strip_copy_of(sname)}"
+                        new_id   = new_scan.get("id") or new_scan.get("scan_id") or "?"
+                        tag      = f"  (history: {history_desc})" if history_desc else "  (no history yet — config only)"
+                        bar.write(f"    ✓ {strip_copy_of(sname)}  →  '{new_name}'  (id: {new_id}){tag}")
+                        copied += 1
+                    except Exception as e:
+                        bar.write(f"    ✗ {strip_copy_of(sname)}  —  {e}")
+                        failed += 1
+                    bar.update(1)
+                bar.close()
+                _SCAN_CACHE.pop(base_url, None)   # invalidate cache — new scans now exist
+
+                print()
+                divider("─")
+                print(f"  Copied: {copied}   Failed: {failed}")
+                print(f"  Only the latest run's results were carried over (not full history).")
+                print(f"  Originals were not touched — only new copies were created.")
+                divider("─")
+                return
+
+        except Exception as e:
+            print(f"  ✗ Error: {e}")
+            return
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # SCAN SCHEDULER
 # ══════════════════════════════════════════════════════════════════════════════
 def scan_scheduler_menu(cfg):
@@ -1631,7 +2271,7 @@ def scan_scheduler_menu(cfg):
                     selected_folder = None
                     step = STEP_SCANS
                 elif src == "3":
-                    kw = ask("  Search keyword", default="", allow_back=True)
+                    kw = ask("  Search keyword(s) — comma-separated for multiple", default="", allow_back=True)
                     if kw == BACK: continue
                     if not kw.strip():
                         print("  ✗ Enter a keyword to search.");  continue
@@ -1763,7 +2403,7 @@ def scan_scheduler_menu(cfg):
 # ══════════════════════════════════════════════════════════════════════════════
 def print_banner():
     divider()
-    print("  Nessus Pipeline — Export · Consolidate · Clean")
+    print("  NCTL — Nessus Control Toolkit")
     print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     if not HAS_TQDM:
         print()
@@ -1794,7 +2434,167 @@ def print_done(cfg, con_root, xls_dir=None, pdf_dir=None):
     print()
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# EXPORT PIPELINE  (submenu — export/consolidate/sort phases)
+# ══════════════════════════════════════════════════════════════════════════════
+def export_pipeline_menu(cfg):
+    """
+    Export → Consolidate → Sort/Clean/Dedup, in whatever combination you need.
+    Lives in its own submenu now that the script also launches, schedules,
+    and copies scans — "export" no longer means the whole tool.
+    """
+    while True:
+        print()
+        divider("─")
+        print("  Export Pipeline")
+        divider("─")
+        print("  1. Full Pipeline     — Export → Consolidate → Sort/Clean/Dedup")
+        print("  2. Phase 1 only      — Export scans from Nessus")
+        print("  3. Phase 2 only      — Consolidate existing per-scan reports")
+        print("  4. Phase 3 only      — Sort flat + Clean + Deduplicate xlsx")
+        print("  5. Phase 2 + 3       — Consolidate then Sort/Clean/Dedup")
+        print("  6. Maestro Lookup    — Match a Maestro portal export against existing VA report xlsx files")
+        print("  7. Back to main menu")
+        divider("─")
+        choice = ask("  Option", default="1")
+
+        if choice == "7":
+            return
+
+        if choice == "6":
+            # ── Maestro Lookup — run the IP match against reports that already exist ──
+            print()
+            divider("─")
+            print("  Maestro Lookup")
+            divider("─")
+            default_reports = os.path.join(cfg["output_dir"], "consolidated_reports")
+            reports_path = ask("  Path containing VA report xlsx files", default=default_reports, allow_back=True)
+            if reports_path == BACK:
+                continue
+            reports_path = os.path.abspath(reports_path.strip())
+            if not os.path.isdir(reports_path):
+                print(f"  ✗ Not found: {reports_path}");  continue
+
+            pf = ask("  Maestro portal export path (.xlsx)", default="", allow_back=True)
+            if pf == BACK:
+                continue
+            if not pf.strip():
+                print("  ✗ Portal file path is required.");  continue
+
+            portal_data, portal_ip_map = load_portal_file(pf.strip())
+            if not portal_ip_map:
+                print("  ✗ No IP/version data found in that file — is it a Maestro xlsx export?")
+                continue
+
+            run_ip_matching_pass(reports_path, portal_ip_map)
+            continue
+
+        if choice not in ("1", "2", "3", "4", "5"):
+            print("  ✗ Invalid option — enter 1 to 7")
+            continue
+
+        root_dir = cfg["output_dir"]
+        con_root = os.path.join(root_dir, "consolidated_reports")
+        os.makedirs(root_dir, exist_ok=True)
+        os.makedirs(con_root, exist_ok=True)
+
+        do_xlsx = cfg["format"] in ("xlsx", "both")
+        do_pdf  = cfg["format"] in ("pdf",  "both")
+
+        folder_data  = {}
+        xls_dir = pdf_dir = None
+
+        # ── Phase 1 ────────────────────────────────────────────────────
+        if choice in ("1", "2"):
+            print()
+            divider("─")
+            print("  PHASE 1 — Exporting scans from Nessus")
+            divider("─")
+            folder_data = run_phase1(cfg)
+
+        # ── Phase 2 ────────────────────────────────────────────────────
+        if choice in ("1", "3", "5"):
+            print()
+            divider("─")
+            print("  PHASE 2 — Consolidating per-folder")
+            divider("─")
+
+            # Ask for optional portal data file once before processing
+            portal_data, portal_ip_map = {}, {}
+            if do_xlsx:
+                print()
+                print("  Portal data file (optional):")
+                print("  • .xlsx — Maestro portal export: matches devices by IP and adds")
+                print("    OssPack Version / SPack Version / SPack Release Date next to Host.")
+                print("    (crawls every sheet in the file automatically — any count works.)")
+                print("  • .txt  — pasted Versa portal summary: populates Director/OSSPack")
+                print("    versions and pre-fills the vuln table.")
+                pf = ask("  Portal file path (leave blank to skip)", default="")
+                if pf.strip():
+                    portal_data, portal_ip_map = load_portal_file(pf.strip())
+                    if portal_ip_map:
+                        print(f"  ✓ Loaded portal xlsx — {len(portal_ip_map)} IP(s) with version data")
+                    elif portal_data.get("director_version") or portal_data.get("vuln_names"):
+                        print(f"  ✓ Loaded: Director={portal_data['director_version'] or 'n/a'}"
+                              f"  OSSPack={portal_data['osspack_version'] or 'n/a'}"
+                              f"  Vulns={len(portal_data['vuln_names'])}")
+                    else:
+                        print("  ⚠  File loaded but no recognisable data found — continuing without it")
+                print()
+
+            if choice in ("1", "5"):
+                if folder_data:
+                    run_phase2_memory(folder_data, con_root, do_xlsx, do_pdf, portal_data=portal_data)
+                else:
+                    src = ask("  Path to per-scan reports directory", default=root_dir)
+                    run_phase2_disk(os.path.abspath(src), con_root, do_xlsx, do_pdf, portal_data=portal_data)
+
+            if choice == "3":
+                src = ask("  Path to per-scan reports directory", default=root_dir)
+                run_phase2_disk(os.path.abspath(src), con_root, do_xlsx, do_pdf, portal_data=portal_data)
+
+            if portal_ip_map:
+                run_ip_matching_pass(con_root, portal_ip_map)
+
+        # ── Phase 3 ────────────────────────────────────────────────────
+        if choice in ("1", "5", "4"):
+            if choice == "4":
+                src = ask("  Path to consolidated_reports folder",
+                          default=os.path.join(root_dir, "consolidated_reports"))
+                con_root = os.path.abspath(src)
+                if not os.path.isdir(con_root):
+                    print(f"  ✗ Not found: {con_root}");  continue
+
+            xls_dir, pdf_dir = run_phase3(con_root, root_dir, do_xlsx, do_pdf)
+
+        print_done(cfg, con_root, xls_dir, pdf_dir)
+
+
 cfg_ref = {}   # module-level ref so signal handler can logout on Ctrl+C
+
+
+def ensure_startup_login(cfg):
+    """
+    Logs in to Nessus once, right at startup, before the main menu is ever
+    shown — instead of waiting for the first menu option that needs it.
+    Retries on failure (there's no menu to fall back to yet), and only gives
+    up if the user explicitly declines to try again.
+    """
+    print()
+    divider("─")
+    print("  Nessus Login")
+    divider("─")
+    while True:
+        try:
+            nessus_ensure_login(cfg)
+            print(f"  ✓ Logged in to {cfg['base_url']} as '{cfg['user']}'\n")
+            return
+        except Exception as e:
+            print(f"\n  ✗ {e}")
+            retry = ask("  Try logging in again? (y/n)", default="y")
+            if retry.lower() not in ("y", "yes"):
+                print("\n  Cannot continue without a Nessus login. Exiting.\n")
+                sys.exit(1)
 
 
 def main():
@@ -1803,46 +2603,50 @@ def main():
         "server": "localhost", "port": "8834",
         "user": "", "passwd": "",
         "base_url": "https://localhost:8834",
-        "output_dir": os.path.abspath("./nessus_reports"),
+        "output_dir": os.path.abspath(f"./nessus_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}"),
         "format": "both", "pdf_chapters": "vuln_by_host", "skip_empty": False,
     }
 
     cfg_ref = cfg
+    log_path = setup_session_logging(cfg)
     print_banner()
+    print(f"  Logging full session output to: {log_path}")
+
+    ensure_startup_login(cfg)
 
     while True:
         print()
         divider("─")
         print("  Main Menu")
         divider("─")
-        print("  1. Full Pipeline     — Export → Consolidate → Sort/Clean/Dedup")
-        print("  2. Phase 1 only      — Export scans from Nessus")
-        print("  3. Phase 2 only      — Consolidate existing per-scan reports")
-        print("  4. Phase 3 only      — Sort flat + Clean + Deduplicate xlsx")
-        print("  5. Phase 2 + 3       — Consolidate then Sort/Clean/Dedup")
-        print("  6. Single Folder     — Pick one scan folder, run full pipeline on it")
-        print("  7. Scan Launcher     — Pick a folder + scans, launch them now")
-        print("  8. Scan Scheduler    — Pick a folder + scans, set a recurring schedule")
-        print("  9. Settings          — Format, PDF chapters, output dir …")
-        print(" 10. Exit")
+        print("  1. Export Pipeline   — Export → Consolidate → Sort/Clean/Dedup")
+        print("  2. Single Folder     — Pick one scan folder, run export pipeline on it")
+        print("  3. Scan Launcher     — Pick a folder + scans, launch them now")
+        print("  4. Scan Scheduler    — Pick a folder + scans, set a recurring schedule")
+        print("  5. Scan Copier       — Find scans, copy them + latest history to another folder")
+        print("  6. Settings          — Format, PDF chapters, output dir …")
+        print("  7. Exit")
         divider("─")
         choice = ask("  Option", default="1")
 
-        if choice == "10":
+        if choice == "7":
             if cfg.get("_token"):
                 nessus_logout(cfg.get("base_url", ""), cfg["_token"])
             print("\n  Goodbye!\n");  sys.exit(0)
 
-        elif choice == "9":
+        elif choice == "6":
             settings_menu(cfg)
 
-        elif choice == "8":
+        elif choice == "5":
+            scan_copier_menu(cfg)
+
+        elif choice == "4":
             scan_scheduler_menu(cfg)
 
-        elif choice == "7":
+        elif choice == "3":
             scan_launcher_menu(cfg)
 
-        elif choice == "6":
+        elif choice == "2":
             # ── Single Folder pipeline ───────────────────────────────────────
             print()
             divider("─")
@@ -1918,89 +2722,25 @@ def main():
                 divider("─")
                 print("  PHASE 2 — Consolidating")
                 divider("─")
-                portal_data = None
+                portal_data, portal_ip_map = {}, {}
                 if do_xlsx:
-                    pf = ask("  Portal file path (leave blank to skip)", default="")
+                    pf = ask("  Portal file path (.xlsx for IP match, or .txt — leave blank to skip)", default="")
                     if pf.strip():
-                        portal_data = parse_portal_file(pf.strip())
+                        portal_data, portal_ip_map = load_portal_file(pf.strip())
                 run_phase2_memory(folder_data, con_root, do_xlsx, do_pdf, portal_data=portal_data)
+                if portal_ip_map:
+                    run_ip_matching_pass(con_root, portal_ip_map)
 
                 xls_dir, pdf_dir = run_phase3(con_root, root_dir, do_xlsx, do_pdf)
                 print_done(cfg, con_root, xls_dir, pdf_dir)
             else:
                 print("  ✗ No data exported for this folder — skipping consolidation.")
 
-        elif choice in ("1", "2", "3", "4", "5"):
-            root_dir = cfg["output_dir"]
-            con_root = os.path.join(root_dir, "consolidated_reports")
-            os.makedirs(root_dir, exist_ok=True)
-            os.makedirs(con_root, exist_ok=True)
-
-            do_xlsx = cfg["format"] in ("xlsx", "both")
-            do_pdf  = cfg["format"] in ("pdf",  "both")
-
-            folder_data  = {}
-            xls_dir = pdf_dir = None
-
-            # ── Phase 1 ────────────────────────────────────────────────────
-            if choice in ("1", "2"):
-                print()
-                divider("─")
-                print("  PHASE 1 — Exporting scans from Nessus")
-                divider("─")
-                folder_data = run_phase1(cfg)
-
-            # ── Phase 2 ────────────────────────────────────────────────────
-            if choice in ("1", "3", "5"):
-                print()
-                divider("─")
-                print("  PHASE 2 — Consolidating per-folder")
-                divider("─")
-
-                # Ask for optional portal data file once before processing
-                portal_data = None
-                if do_xlsx:
-                    print()
-                    print("  Portal data file (optional):")
-                    print("  Paste the Versa portal content into a .txt file, then provide the path.")
-                    print("  This populates Director/OSSPack versions and pre-fills the vuln table.")
-                    pf = ask("  Portal file path (leave blank to skip)", default="")
-                    if pf.strip():
-                        portal_data = parse_portal_file(pf.strip())
-                        if portal_data["director_version"] or portal_data["vuln_names"]:
-                            print(f"  ✓ Loaded: Director={portal_data['director_version'] or 'n/a'}"
-                                  f"  OSSPack={portal_data['osspack_version'] or 'n/a'}"
-                                  f"  Vulns={len(portal_data['vuln_names'])}")
-                        else:
-                            print("  ⚠  File loaded but no recognisable data found — continuing without it")
-                    print()
-
-                if choice in ("1", "5"):
-                    if folder_data:
-                        run_phase2_memory(folder_data, con_root, do_xlsx, do_pdf, portal_data=portal_data)
-                    else:
-                        src = ask("  Path to per-scan reports directory", default=root_dir)
-                        run_phase2_disk(os.path.abspath(src), con_root, do_xlsx, do_pdf, portal_data=portal_data)
-
-                if choice == "3":
-                    src = ask("  Path to per-scan reports directory", default=root_dir)
-                    run_phase2_disk(os.path.abspath(src), con_root, do_xlsx, do_pdf, portal_data=portal_data)
-
-            # ── Phase 3 ────────────────────────────────────────────────────
-            if choice in ("1", "5", "4"):
-                if choice == "4":
-                    src = ask("  Path to consolidated_reports folder",
-                              default=os.path.join(root_dir, "consolidated_reports"))
-                    con_root = os.path.abspath(src)
-                    if not os.path.isdir(con_root):
-                        print(f"  ✗ Not found: {con_root}");  continue
-
-                xls_dir, pdf_dir = run_phase3(con_root, root_dir, do_xlsx, do_pdf)
-
-            print_done(cfg, con_root, xls_dir, pdf_dir)
+        elif choice == "1":
+            export_pipeline_menu(cfg)
 
         else:
-            print("  ✗ Invalid option — enter 1 to 10")
+            print("  ✗ Invalid option — enter 1 to 7")
 
 
 if __name__ == "__main__":
