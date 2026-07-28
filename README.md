@@ -24,17 +24,21 @@ Export Pipeline submenu
 ------------------------
   Phase 1  Export      : Download every completed scan as xlsx and/or pdf,
                          mirroring the folder structure.
+                         
   Phase 2  Consolidate : Merge all per-scan xlsx/pdf files per folder into
                          one consolidated xlsx (Summary + Breakdown +
                          Findings) and one merged pdf per folder. Optionally
                          cross-references a portal export file:
+                         
                            • .xlsx (Versa Maestro export) — matches devices
                              by IP across every sheet in the file (any
                              number of sheets) and injects OssPack Version /
                              SPack Version / SPack Release Date next to each
                              matched Host in the Findings sheet.
+                             
                            • .txt (pasted Versa portal summary) — populates
                              Director/OSSPack versions and a vuln-name table.
+                             
   Phase 3  Sort/Clean  : Copy all consolidated xlsx → flat xls/ folder,
                          pdf → flat pdf/ folder (no subfolders). Then for
                          every xlsx: deduplicate findings and write a
@@ -52,14 +56,18 @@ Other features
                           (ip="", port="", username="", password="") to
                           skip the login prompt entirely; on a failed
                           auto-login you're offered a retry or manual entry.
+                          
   • Session logging     — every run's full console output (including
                           progress bars and tracebacks) is mirrored to
                           <output-dir>/logs/session_<timestamp>.log.
+                          
   • Back navigation     — the multi-step wizards (Scan Launcher/Scheduler/
                           Copier, Single Folder) accept 'b'/'back' at every
                           prompt instead of forcing a restart.
+                          
  
 Output layout:
+
   nessus_report_<YYYYMMDD>_<HHMMSS>/    ← default output dir (timestamped per run)
   ├── logs/
   │   └── session_<timestamp>.log
