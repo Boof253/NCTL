@@ -1,4 +1,4 @@
-ip=""
-port=""
+ip="localhost"
+port="8834"
 username=""
 password=""
