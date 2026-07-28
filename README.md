@@ -2,8 +2,8 @@ NCTL — Nessus Control Toolkit
 ==============================
 An interactive, menu-driven toolkit for working with a Nessus Professional
 / Manager instance: exporting and consolidating scan results, launching,
-scheduling, and copying scans, and cross-referencing results against a
-Versa Maestro portal export. No CLI flags — everything is driven from the
+scheduling, and copying scans, and cross-referencing results against a 
+portal export. No CLI flags — everything is driven from the
 in-terminal menu. Login happens once at startup, before the main menu ever
 appears, and stays alive for the whole session (no re-prompting between
 menu options, no logout until you actually choose Exit).
